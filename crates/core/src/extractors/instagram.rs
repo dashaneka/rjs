@@ -10,7 +10,7 @@ use regex::Regex;
 use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 
-use super::{dimension, number, segment_after, text, title_from_caption};
+use super::{dimension, number, segment_after, text, title_from_caption, unique_ids};
 use crate::error::fail;
 use crate::{Client, Format, Media, MediaKind, Platform, Result};
 
@@ -26,7 +26,7 @@ const NEEDS_LOGIN: &str = "Instagram only shows this to logged-in visitors right
 static LSD_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""LSD",\[\],\{"token":"([^"]+)""#).unwrap());
 static PAGE_DATA: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<script\b[^>]*\bdata-sjs>(\{.+?\})</script>"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?s)<script\b[^>]*\bdata-sjs>(\{.+?\})</script>"#).unwrap());
 static REPRESENTATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?s)<Representation\b([^>]*)>(.*?)</Representation>"#).unwrap());
 static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(\w+)="([^"]*)""#).unwrap());
@@ -143,12 +143,14 @@ fn stories_in(url: &Url) -> Option<Stories> {
             story: rest.first().copied().filter(is_id).map(str::to_owned),
         }),
         ["s", encoded, ..] => {
-            let engine = base64::engine::GeneralPurpose::new(
-                &base64::alphabet::STANDARD,
-                base64::engine::GeneralPurposeConfig::new()
-                    .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
-            );
-            let decoded = base64::Engine::decode(&engine, encoded).ok()?;
+            let config = base64::engine::GeneralPurposeConfig::new()
+                .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent);
+            let decoded = [&base64::alphabet::URL_SAFE, &base64::alphabet::STANDARD]
+                .into_iter()
+                .find_map(|alphabet| {
+                    let engine = base64::engine::GeneralPurpose::new(alphabet, config);
+                    base64::Engine::decode(&engine, encoded).ok()
+                })?;
             let id = String::from_utf8(decoded)
                 .ok()?
                 .strip_prefix("highlight:")?
@@ -359,7 +361,7 @@ fn node_media(
 ) -> Option<Media> {
     let videos = node["video_versions"].as_array().filter(|v| !v.is_empty());
     let mut seen = HashSet::new();
-    let (kind, formats): (MediaKind, Vec<Format>) = match videos {
+    let (kind, mut formats): (MediaKind, Vec<Format>) = match videos {
         Some(versions) => (
             MediaKind::Video,
             versions
@@ -385,6 +387,7 @@ fn node_media(
     if formats.is_empty() {
         return None;
     }
+    unique_ids(&mut formats);
     Some(Media {
         platform: Platform::Instagram,
         kind,

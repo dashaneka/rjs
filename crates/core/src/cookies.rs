@@ -2,6 +2,7 @@
 //! Only cookies for the supported sites are kept.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Error, Result};
@@ -115,18 +116,36 @@ pub fn from_browser(spec: &str) -> Result<Vec<Cookie>> {
 
 /// Opens a copy of a browser's cookie database, since the browser keeps the original locked.
 fn open_copy(db: &Path) -> Result<(rusqlite::Connection, TempCopy)> {
-    let copy =
-        TempCopy(std::env::temp_dir().join(format!("rjs-cookies-{}.sqlite", std::process::id())));
-    std::fs::copy(db, &copy.0).map_err(|e| fail(format!("couldn't read {}: {e}", db.display())))?;
+    static NEXT_COPY: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+    let copy = TempCopy(
+        std::env::temp_dir().join(format!("rjs-cookies-{}-{seq}.sqlite", std::process::id())),
+    );
+    copy_private(db, &copy.0).map_err(|e| fail(format!("couldn't read {}: {e}", db.display())))?;
     for suffix in ["-wal", "-shm"] {
         let side = PathBuf::from(format!("{}{suffix}", db.display()));
         if side.exists() {
-            let _ = std::fs::copy(&side, format!("{}{suffix}", copy.0.display()));
+            let dest = PathBuf::from(format!("{}{suffix}", copy.0.display()));
+            let _ = copy_private(&side, &dest);
         }
     }
     let conn = rusqlite::Connection::open(&copy.0)
         .map_err(|e| fail(format!("couldn't open the cookie database: {e}")))?;
     Ok((conn, copy))
+}
+
+fn copy_private(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut output = options.open(dest)?;
+    std::io::copy(&mut input, &mut output)?;
+    Ok(())
 }
 
 struct TempCopy(PathBuf);

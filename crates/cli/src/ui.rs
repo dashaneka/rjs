@@ -9,6 +9,7 @@ use rjs_core::{Error, Format, Media, MediaKind, Platform, Profile, Progress, Sel
 
 /// Width of the item label column, e.g. `video 12`.
 const LABEL: usize = 10;
+const TICK_CHARS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ";
 
 fn width() -> usize {
     Term::stdout()
@@ -37,8 +38,37 @@ fn dot() -> StyledObject<&'static str> {
     style("·").dim()
 }
 
+fn rail() -> StyledObject<&'static str> {
+    style("│").dim()
+}
+
+/// Quiet spinner shown while waiting on a site's page or API; clears itself when dropped.
+pub struct Spinner(ProgressBar);
+
+impl Spinner {
+    pub fn new(message: &str) -> Self {
+        let bar = ProgressBar::new_spinner();
+        bar.set_draw_target(ProgressDrawTarget::stderr());
+        bar.set_style(
+            ProgressStyle::with_template("  {spinner:.cyan} {msg}")
+                .expect("valid spinner template")
+                .tick_chars(TICK_CHARS),
+        );
+        bar.set_message(style(message).dim().to_string());
+        bar.enable_steady_tick(Duration::from_millis(80));
+        Self(bar)
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.0.disable_steady_tick();
+        self.0.finish_and_clear();
+    }
+}
+
 pub fn post_header(first: &Media, count: usize) {
-    let mut line = format!(" {}", badge(first.platform));
+    let mut line = format!("  {}", badge(first.platform));
     if let Some(author) = &first.author {
         // Only these sites give usernames; the rest give display names.
         let author = match first.platform {
@@ -60,13 +90,13 @@ pub fn post_header(first: &Media, count: usize) {
 
 pub fn profile_header(profile: &Profile) {
     let mut line = format!(
-        " {} {} {}",
+        "  {} {} {}",
         badge(profile.platform),
         dot(),
         style(format!("@{}", profile.username)).bold()
     );
     if let Some(name) = profile.name.as_deref().filter(|n| *n != profile.username) {
-        line += &format!("  {name}");
+        line += &format!("  {}", style(name).dim());
     }
     println!();
     println!("{line}");
@@ -83,14 +113,14 @@ pub fn profile_header(profile: &Profile) {
         stats.push(style("private account").yellow().to_string());
     }
     if !stats.is_empty() {
-        println!(" {}", style(stats.join(" · ")).dim());
+        println!("  {} {}", rail(), style(stats.join(" · ")).dim());
     }
     println!();
 }
 
 fn caption(text: Option<&str>) {
     if let Some(text) = text {
-        println!(" {}", truncate_str(text, width() - 2, "…"));
+        println!("  {} {}", rail(), truncate_str(text, width() - 4, "…"));
     }
 }
 
@@ -112,7 +142,7 @@ pub fn skipped(label: &str, path: &Path) {
         "  {} {:<LABEL$} {:<21}   {}",
         style("•").dim(),
         style(label).dim(),
-        style("already saved").dim(),
+        style("already in the bag").dim(),
         pretty_path(path),
     );
 }
@@ -129,24 +159,25 @@ pub fn item_failed(label: &str, error: &Error) {
 pub fn failed(link: &str, error: &Error) {
     let heading = match error {
         Error::Extract { platform, .. } => badge(*platform).to_string(),
-        Error::Cookies(_) => style("Couldn't load logins").red().bold().to_string(),
-        _ => style("Couldn't download").red().bold().to_string(),
+        Error::Cookies(_) => style("Cookie jar mishap").red().bold().to_string(),
+        _ => style("Hit a snag").red().bold().to_string(),
     };
     println!();
-    println!(" {} {}", style("✗").red().bold(), heading);
-    println!("   {}", message(error));
+    println!("  {} {}", style("✗").red().bold(), heading);
+    println!("    {}", message(error));
     if !link.is_empty() {
-        println!("   {}", style(truncate_str(link, width() - 4, "…")).dim());
+        println!("    {}", style(truncate_str(link, width() - 5, "…")).dim());
     }
 }
 
 pub fn cookies_loaded(count: usize, source: &str) {
     let text = match count {
-        0 => format!("No logins for supported sites found in {source}"),
-        n => format!("Using {n} login cookies from {source}"),
+        0 => format!("No logins for supported sites found in {source} (empty cookie jar)"),
+        1 => format!("Borrowed 1 login cookie from {source} (we'll put it back, promise)"),
+        n => format!("Borrowed {n} login cookies from {source} (we'll put them back, promise)"),
     };
     println!();
-    println!(" {} {}", style("🔑").dim(), style(text).dim());
+    println!("  {} {}", style("🍪").dim(), style(text).dim());
 }
 
 pub fn note(text: &str) {
@@ -156,7 +187,9 @@ pub fn note(text: &str) {
 fn message(error: &Error) -> String {
     match error {
         Error::Extract { message, .. } | Error::Cookies(message) => capitalize(message),
-        Error::Unsupported(_) => "Not a supported site (run `rjs --help` for the list)".into(),
+        Error::Unsupported(_) => {
+            "Never heard of that site — run `rjs --help` to see where I can go.".into()
+        }
         Error::Network(error)
             if error.status().is_some_and(|status| status.as_u16() == 403)
                 && error
@@ -166,12 +199,19 @@ fn message(error: &Error) -> String {
                         host == "googlevideo.com" || host.ends_with(".googlevideo.com")
                     }) =>
         {
-            "YouTube blocked the selected quality (403). Quality was kept; use --choose to pick another stream or try again later.".into()
+            "YouTube slammed the door on this quality (403). I didn't downgrade it behind your back — try --choose for another stream, or try again later.".into()
+        }
+        Error::Network(error) if error.is_timeout() => {
+            "The site left us on read (timed out). Give it another shot.".into()
+        }
+        Error::Network(error) if error.is_connect() => {
+            "Couldn't reach the site — check your connection (or maybe it's having a moment).".into()
         }
         other => capitalize(&other.to_string()),
     }
 }
 
+#[derive(Default)]
 pub struct Totals {
     pub saved: usize,
     pub skipped: usize,
@@ -180,22 +220,27 @@ pub struct Totals {
 }
 
 pub fn summary(totals: &Totals, elapsed: Duration, dir: &Path) {
-    let mut parts = vec![format!("{} saved", totals.saved)];
+    let mut parts = Vec::new();
+    if totals.saved > 0 {
+        parts.push(format!("{} saved", totals.saved));
+    }
     if totals.skipped > 0 {
-        parts.push(format!("{} already saved", totals.skipped));
+        parts.push(format!("{} already here", totals.skipped));
     }
     if totals.failed > 0 {
         parts.push(style(format!("{} failed", totals.failed)).red().to_string());
     }
-    let title = if totals.failed > 0 {
-        style("Finished with errors").yellow().bold()
-    } else {
-        style("Done").green().bold()
+    let title = match (totals.saved, totals.skipped, totals.failed) {
+        (0, 0, _) => style("Well, that went sideways").red().bold(),
+        (_, _, f) if f > 0 => style("Mostly done (a few bumps)").yellow().bold(),
+        (0, _, 0) => style("Nothing new to grab").cyan().bold(),
+        (_, s, 0) if s > 0 => style("All caught up").green().bold(),
+        _ => style("All done").green().bold(),
     };
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     println!();
     println!(
-        " {}  {} {} {}",
+        "  {}  {} {} {}",
         title,
         parts.join(&format!(" {} ", dot())),
         dot(),
@@ -284,28 +329,41 @@ pub fn media_info(media: &Media, label: Option<&str>) {
             .collect::<Vec<_>>()
             .join("  ")
     };
+    let rule = shown
+        .iter()
+        .map(|&col| "─".repeat(widths[col]))
+        .collect::<Vec<_>>()
+        .join("  ");
 
     println!(
         "    {}",
         render(&head.map(String::from), &Style::new().dim())
     );
+    println!("    {}", style(rule).dim());
     for (f, row) in media.formats.iter().zip(&rows) {
         if default.contains(&f.id.as_str()) {
             println!(
                 "  {} {}  {}",
                 style("▸").cyan().bold(),
                 render(row, &Style::new().bold()),
-                style("default").cyan()
+                style("★ best").cyan()
             );
         } else {
-            println!("    {}", render(row, &Style::new()));
+            let row_style = if !f.has_video && f.has_audio {
+                Style::new().cyan()
+            } else if f.has_video && !f.has_audio {
+                Style::new().dim()
+            } else {
+                Style::new()
+            };
+            println!("    {}", render(row, &row_style));
         }
     }
     println!();
 }
 
 pub fn hint(text: &str) {
-    println!(" {}", style(text).dim());
+    println!("  {}", style(text).dim());
 }
 
 /// Progress bar for one file; stays invisible until the download actually starts.
@@ -355,11 +413,11 @@ impl Bar {
             ProgressStyle::with_template(template)
                 .expect("valid template")
                 .progress_chars("━╸─")
-                .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
+                .tick_chars(TICK_CHARS),
         );
         // Videos that come as separate streams download their audio second.
-        bar.set_message(if part == "audio" {
-            style("audio").dim().to_string()
+        bar.set_message(if part == "audio" && bar.prefix() != "audio" {
+            style("soundtrack").dim().to_string()
         } else {
             String::new()
         });
@@ -420,8 +478,10 @@ pub fn size(bytes: u64) -> String {
 fn bitrate(bps: u64) -> String {
     if bps >= 1_000_000 {
         format!("{:.1} Mb/s", bps as f64 / 1e6)
-    } else {
+    } else if bps >= 1_000 {
         format!("{} kb/s", bps / 1000)
+    } else {
+        format!("{bps} b/s")
     }
 }
 
@@ -455,8 +515,12 @@ fn pretty_path(path: &Path) -> String {
     if shown.is_empty() {
         return ".".into();
     }
-    match shown.rsplit_once('/') {
-        Some((dir, file)) => format!("{}{}", style(format!("{dir}/")).dim(), file),
+    match shown.rsplit_once(['/', '\\']) {
+        Some((dir, file)) => format!(
+            "{}{}",
+            style(format!("{dir}{}", std::path::MAIN_SEPARATOR)).dim(),
+            file
+        ),
         None => shown,
     }
 }

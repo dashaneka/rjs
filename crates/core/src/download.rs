@@ -70,11 +70,15 @@ pub async fn download_media(
     });
     let dest = dir.join(media.file_name(match selection {
         Selection::Single(format) => &format.ext,
-        Selection::Merge { .. } => "mp4",
+        Selection::Merge { video, audio } => merged_ext(video, audio),
     }));
     if options.skip_existing {
         // HLS downloads end up as `.ts` files when ffmpeg isn't installed.
-        for existing in [dest.clone(), dest.with_extension("ts")] {
+        let mut candidates = vec![dest.clone()];
+        if matches!(selection, Selection::Single(f) if f.protocol == Protocol::Hls) {
+            candidates.push(dest.with_extension("ts"));
+        }
+        for existing in candidates {
             if fs::try_exists(&existing).await? {
                 return Ok(Saved {
                     path: existing,
@@ -94,15 +98,26 @@ pub async fn download_media(
             download_file(client, format, &dest, label, options, progress).await?
         }
         Selection::Merge { video, audio } => {
+            ensure_ffmpeg().await?;
             let video_path = dest.with_extension(format!("video.{}", video.ext));
             let audio_path = dest.with_extension(format!("audio.{}", audio.ext));
             let video_path =
                 download_file(client, video, &video_path, "video", options, progress).await?;
             let audio_path =
-                download_file(client, audio, &audio_path, "audio", options, progress).await?;
-            merge(&video_path, &audio_path, &dest).await?;
-            fs::remove_file(&video_path).await?;
-            fs::remove_file(&audio_path).await?;
+                match download_file(client, audio, &audio_path, "audio", options, progress).await {
+                    Ok(path) => path,
+                    Err(e) => {
+                        let _ = fs::remove_file(&video_path).await;
+                        return Err(e);
+                    }
+                };
+            let merged = merge(&video_path, &audio_path, &dest).await;
+            let _ = fs::remove_file(&video_path).await;
+            let _ = fs::remove_file(&audio_path).await;
+            if let Err(e) = merged {
+                let _ = fs::remove_file(&dest).await;
+                return Err(e);
+            }
             dest
         }
     };
@@ -110,6 +125,20 @@ pub async fn download_media(
         path,
         skipped: false,
     })
+}
+
+fn merged_ext(video: &Format, audio: &Format) -> &'static str {
+    if video.ext == "webm" && audio.ext == "webm" {
+        return "webm";
+    }
+    let incompat = [video.codec.as_deref(), audio.codec.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|c| {
+            let c = c.to_ascii_lowercase();
+            c.contains("vp8") || c.contains("vorbis")
+        });
+    if incompat { "mkv" } else { "mp4" }
 }
 
 /// Downloads one format and returns where it was saved (normally `dest`).
@@ -126,29 +155,30 @@ async fn download_file(
     }
     let headers = request_headers(format);
 
-    let probe = client
-        .http_for(&format.url)
-        .get(&format.url)
-        .headers(headers.clone())
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await?
-        .error_for_status()?;
-    let total = if probe.status() == StatusCode::PARTIAL_CONTENT {
-        total_from_content_range(probe.headers())
-    } else {
-        None
-    };
-    drop(probe);
-
-    match total {
-        Some(total) => {
-            download_pieces(
-                client, format, &headers, dest, total, label, options, progress,
-            )
-            .await?;
+    let probe = send_with_retry(|| {
+        client
+            .http_for(&format.url)
+            .get(&format.url)
+            .headers(headers.clone())
+            .header(RANGE, "bytes=0-0")
+            .send()
+    })
+    .await?;
+    if probe.status() == StatusCode::PARTIAL_CONTENT {
+        let total = total_from_content_range(probe.headers());
+        drop(probe);
+        match total {
+            Some(total) => {
+                download_pieces(
+                    client, format, &headers, dest, total, label, options, progress,
+                )
+                .await?;
+            }
+            None => download_whole(client, format, &headers, dest, label, progress).await?,
         }
-        None => download_whole(client, format, &headers, dest, label, progress).await?,
+    } else {
+        // The server ignored Range and already returned the whole response; stream it directly.
+        save_response(probe, format, dest, label, progress).await?;
     }
     Ok(dest.to_path_buf())
 }
@@ -317,13 +347,24 @@ async fn download_whole(
     label: &str,
     progress: &dyn Progress,
 ) -> Result<()> {
-    let mut resp = client
-        .http_for(&format.url)
-        .get(&format.url)
-        .headers(headers.clone())
-        .send()
-        .await?
-        .error_for_status()?;
+    let resp = send_with_retry(|| {
+        client
+            .http_for(&format.url)
+            .get(&format.url)
+            .headers(headers.clone())
+            .send()
+    })
+    .await?;
+    save_response(resp, format, dest, label, progress).await
+}
+
+async fn save_response(
+    mut resp: reqwest::Response,
+    format: &Format,
+    dest: &Path,
+    label: &str,
+    progress: &dyn Progress,
+) -> Result<()> {
     // Some CDNs omit Content-Length even though the extractor knows the size.
     progress.start(label, resp.content_length().or(format.size), 0);
 
@@ -338,10 +379,46 @@ async fn download_whole(
     Ok(())
 }
 
+async fn send_with_retry<F, Fut>(mut send: F) -> Result<reqwest::Response>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<reqwest::Response, reqwest::Error>>,
+{
+    let mut failures = 0;
+    loop {
+        let result: Result<reqwest::Response> =
+            async { Ok(send().await?.error_for_status()?) }.await;
+        match result {
+            Ok(resp) => return Ok(resp),
+            Err(e) if permanent_http_error(&e) || failures >= RETRIES => return Err(e),
+            Err(_) => {
+                failures += 1;
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(failures))).await;
+            }
+        }
+    }
+}
+
 fn permanent_http_error(error: &Error) -> bool {
     matches!(error, Error::Network(error) if error.status().is_some_and(|status| {
         status.is_client_error() && !matches!(status.as_u16(), 408 | 429)
     }))
+}
+
+async fn ensure_ffmpeg() -> Result<()> {
+    match tokio::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Ffmpeg(
+            "ffmpeg is not installed; it's needed to join video and audio".into(),
+        )),
+        Err(e) => Err(Error::Io(e)),
+    }
 }
 
 async fn merge(video: &Path, audio: &Path, dest: &Path) -> Result<()> {
@@ -632,5 +709,93 @@ mod tests {
     fn part_paths_keep_extension() {
         let path = part_path(Path::new("/tmp/a_1.mp4"), "part0of4");
         assert_eq!(path, Path::new("/tmp/a_1.mp4.part0of4"));
+    }
+
+    #[test]
+    fn chooses_compatible_merged_extension() {
+        let mut webm_v = Format::mp4("248", "v");
+        webm_v.ext = "webm".into();
+        let mut webm_a = Format::mp4("251", "a");
+        webm_a.ext = "webm".into();
+        assert_eq!(merged_ext(&webm_v, &webm_a), "webm");
+
+        let mp4_v = Format::mp4("137", "v");
+        assert_eq!(merged_ext(&mp4_v, &webm_a), "mp4");
+
+        let mut vorbis_a = Format::mp4("171", "a");
+        vorbis_a.ext = "webm".into();
+        vorbis_a.codec = Some("vorbis".into());
+        assert_eq!(merged_ext(&mp4_v, &vorbis_a), "mkv");
+    }
+
+    #[tokio::test]
+    async fn server_ignoring_range_is_fetched_in_one_request() {
+        let (url, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world",
+        )
+        .await;
+        let format = Format::mp4("test", url);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rjs-single-get-{unique}.mp4"));
+        download_file(
+            &Client::new().unwrap(),
+            &format,
+            &path,
+            "video",
+            &DownloadOptions::default(),
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), b"hello world");
+        fs::remove_file(path).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_hls_audio_does_not_skip_for_existing_ts_video() {
+        let (url, server) =
+            serve_once("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\naudio")
+                .await;
+        let mut audio = Format::mp4("140", url);
+        audio.ext = "m4a".into();
+        audio.has_video = false;
+        let media = Media {
+            platform: crate::Platform::YouTube,
+            kind: crate::MediaKind::Video,
+            id: "skip-ts-test".into(),
+            title: None,
+            author: None,
+            thumbnail: None,
+            duration: None,
+            formats: vec![audio],
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "rjs-skip-ts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).await.unwrap();
+        fs::write(dir.join("youtube_skip-ts-test.ts"), b"video")
+            .await
+            .unwrap();
+        let saved = download_media(
+            &Client::new().unwrap(),
+            &media,
+            &dir,
+            &DownloadOptions::default(),
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+        assert!(!saved.skipped);
+        assert_eq!(fs::read(&saved.path).await.unwrap(), b"audio");
+        fs::remove_dir_all(dir).await.unwrap();
+        server.await.unwrap();
     }
 }

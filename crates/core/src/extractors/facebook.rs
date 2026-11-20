@@ -1,12 +1,9 @@
 //! Reads video links from the JSON Facebook embeds in its video and reel pages.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
 use reqwest::Url;
 use serde_json::Value;
 
-use super::{segment_after, unescape_html};
+use super::{meta, segment_after};
 use crate::error::fail;
 use crate::{Client, Format, Media, MediaKind, Platform, Result};
 
@@ -15,9 +12,6 @@ const URL_KEYS: [(&str, &str); 2] = [
     ("browser_native_sd_url", "browser_native_hd_url"),
     ("playable_url", "playable_url_quality_hd"),
 ];
-
-static OG_TITLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<meta property="og:title" content="([^"]*)""#).unwrap());
 
 pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
     // Share links (fb.watch, /share/v/...) redirect to the real video page.
@@ -54,9 +48,8 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         }
     }
 
-    let (title, author) = OG_TITLE
-        .captures(&page.html)
-        .map(|c| split_title(&unescape_html(&c[1])))
+    let (title, author) = meta(&page.html, "og:title")
+        .map(|t| split_title(&t))
         .unwrap_or_default();
     Ok(vec![Media {
         platform: Platform::Facebook,
@@ -104,7 +97,7 @@ fn video_objects(html: &str) -> Vec<Value> {
 /// Walks back from `pos` to the `{` that opens the object containing `key`.
 fn enclosing_object(html: &str, pos: usize, key: &str) -> Option<Value> {
     let mut end = pos;
-    for _ in 0..64 {
+    for _ in 0..512 {
         let start = html[..end].rfind('{')?;
         let parsed = serde_json::Deserializer::from_str(&html[start..])
             .into_iter::<Value>()
@@ -135,6 +128,7 @@ fn split_title(full: &str) -> (Option<String>, Option<String>) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::unescape_html;
     use super::*;
 
     #[test]

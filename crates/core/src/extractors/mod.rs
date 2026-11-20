@@ -182,12 +182,41 @@ fn unescape_html(s: &str) -> String {
         .into_owned()
 }
 
-/// Adds a `Referer` header, which these sites' file servers expect.
+/// Adds a `Referer` header when missing, which these sites' file servers expect.
 fn with_referer(mut formats: Vec<Format>, referer: &str) -> Vec<Format> {
     for f in &mut formats {
-        f.headers.push(("Referer".into(), referer.into()));
+        if !f
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        {
+            f.headers.push(("Referer".into(), referer.into()));
+        }
     }
     formats
+}
+
+/// Ensures every format has a unique ID so `-f <id>` can reach any stream.
+fn unique_ids(formats: &mut [Format]) {
+    let mut seen = std::collections::HashSet::new();
+    for f in formats {
+        if seen.insert(f.id.clone()) {
+            continue;
+        }
+        let base = f.id.clone();
+        if let Some(kbps) = f.bitrate.map(|b| b / 1000).filter(|&k| k > 0) {
+            let candidate = format!("{base}-{kbps}k");
+            if seen.insert(candidate.clone()) {
+                f.id = candidate;
+                continue;
+            }
+        }
+        let mut n = 2;
+        while !seen.insert(format!("{base}-{n}")) {
+            n += 1;
+        }
+        f.id = format!("{base}-{n}");
+    }
 }
 
 /// Downloads JSON, sending `referer`.

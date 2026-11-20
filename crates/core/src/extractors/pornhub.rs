@@ -7,14 +7,15 @@ use regex::Regex;
 use reqwest::Url;
 use serde_json::Value;
 
-use super::{dimension, json, meta, number, segment_after, text, with_referer};
+use super::{dimension, json, meta, number, segment_after, text, unique_ids, with_referer};
+use crate::download::hls;
 use crate::error::fail;
 use crate::{Client, Format, Media, MediaKind, Platform, Result};
 
 static FLASHVARS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"var\s+flashvars_\d+\s*=\s*(\{.+?\});").unwrap());
 static DEFINITIONS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"mediaDefinitions?["']?\s*:\s*(\[.+?\}\s*\])"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?s)mediaDefinitions?["']?\s*:\s*(\[.+?\}\s*\])"#).unwrap());
 
 pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> Result<Vec<Media>> {
     let id = video_id(url, platform)
@@ -61,6 +62,7 @@ pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> R
             .unwrap_or_default(),
     };
 
+    let headers = vec![("Referer".to_owned(), home.clone())];
     let mut formats = Vec::new();
     for kind in ["mp4", "hls"] {
         for definition in definitions.iter().filter(|d| d["format"] == kind) {
@@ -68,22 +70,26 @@ pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> R
             else {
                 continue;
             };
-            // Without a quality, the link returns the list of qualities.
-            let sources = if number(definition, "/quality").is_some() {
-                vec![definition.clone()]
-            } else {
-                match json(client, link.as_str(), &home).await {
-                    Ok(Value::Array(list)) => list,
-                    _ => Vec::new(),
+            // Without a single numeric quality, the link either points straight at an
+            // HLS master playlist or returns a JSON list of qualities.
+            if number(definition, "/quality").is_some() {
+                if let Some(f) = source_format(definition, &home_url) {
+                    formats.push(f);
                 }
-            };
-            formats.extend(sources.iter().filter_map(|s| source_format(s, &home_url)));
+            } else if kind == "hls" && link.path().ends_with(".m3u8") {
+                if let Ok(found) = hls::formats(client, link.as_str(), &headers).await {
+                    formats.extend(found);
+                }
+            } else if let Ok(Value::Array(list)) = json(client, link.as_str(), &home).await {
+                formats.extend(list.iter().filter_map(|s| source_format(s, &home_url)));
+            }
         }
         // MP4s cover the same qualities as the HLS streams and resume better.
         if !formats.is_empty() {
             break;
         }
     }
+    unique_ids(&mut formats);
     if formats.is_empty() {
         return Err(fail(
             platform,

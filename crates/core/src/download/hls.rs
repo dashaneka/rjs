@@ -49,10 +49,14 @@ pub(super) async fn download(
 ) -> Result<PathBuf> {
     let headers = super::request_headers(format);
     let (mut base, mut text) = fetch_playlist(client, &format.url, &headers).await?;
-    if let Some(best) = variants(&text, &base).into_iter().max_by_key(|f| {
-        let pixels = u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0));
-        (pixels, f.bitrate.unwrap_or(0))
-    }) {
+    if let Some(best) = variants(&text, &base)
+        .into_iter()
+        .filter(|f| f.has_video)
+        .max_by_key(|f| {
+            let pixels = u64::from(f.width.unwrap_or(0)) * u64::from(f.height.unwrap_or(0));
+            (pixels, f.bitrate.unwrap_or(0))
+        })
+    {
         (base, text) = fetch_playlist(client, &best.url, &headers).await?;
     }
     let playlist = parse_media(&text, &base)?;
@@ -98,14 +102,26 @@ pub(super) async fn download(
         fs::rename(&part, dest).await?;
         return Ok(dest.to_path_buf());
     }
-    if run_ffmpeg(
-        &[&part],
-        &["-bsf:a", "aac_adtstoasc"],
-        dest,
-        "converting the video to MP4",
-    )
-    .await?
-    {
+    let remuxed = if format.has_audio {
+        match run_ffmpeg(
+            &[&part],
+            &["-bsf:a", "aac_adtstoasc"],
+            dest,
+            "converting the video to MP4",
+        )
+        .await
+        {
+            Ok(ran) => ran,
+            // Non-AAC audio (e.g. MP3/AC-3) fails aac_adtstoasc; retry with a plain stream copy.
+            Err(Error::Ffmpeg(_)) => {
+                run_ffmpeg(&[&part], &[], dest, "converting the video to MP4").await?
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        run_ffmpeg(&[&part], &[], dest, "converting the video to MP4").await?
+    };
+    if remuxed {
         fs::remove_file(&part).await?;
         return Ok(dest.to_path_buf());
     }
@@ -255,9 +271,14 @@ fn variants(text: &str, base: &Url) -> Vec<Format> {
             .get("LANGUAGE")
             .map(String::as_str)
             .unwrap_or("unknown");
-        let id = format!("hls-audio-{group}-{lang}");
+        let base_id = format!("hls-audio-{group}-{lang}");
+        let mut id = base_id.clone();
         if !ids.insert(id.clone()) {
-            continue;
+            let mut n = 2;
+            while !ids.insert(format!("{base_id}-{n}")) {
+                n += 1;
+            }
+            id = format!("{base_id}-{n}");
         }
         formats.push(Format {
             has_video: false,
@@ -443,17 +464,21 @@ mod tests {
     #[test]
     fn external_audio_groups_are_separate_streams_not_silent_muxed_videos() {
         let manifest = "#EXTM3U\n\
-            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"english.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",LANGUAGE=\"en\",DEFAULT=NO,NAME=\"English (descriptive)\",URI=\"desc.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",LANGUAGE=\"en\",DEFAULT=YES,NAME=\"English - original\",URI=\"english.m3u8\"\n\
             #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",LANGUAGE=\"fr\",DEFAULT=NO,URI=\"french.m3u8\"\n\
             #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS=\"avc1,mp4a\",AUDIO=\"sound\"\n\
             video.m3u8\n";
         let formats = variants(manifest, &base());
-        assert_eq!(formats.len(), 3);
+        assert_eq!(formats.len(), 4);
         assert!(formats[0].has_video && !formats[0].has_audio);
-        assert!(!formats[1].has_video && formats[1].has_audio);
-        assert_eq!(formats[1].audio_language.as_deref(), Some("en"));
-        assert!(formats[1].audio_default && !formats[2].audio_default);
-        assert_eq!(formats[2].url, "https://cdn.example/v/french.m3u8");
+        assert!(!formats[1].has_video && formats[1].has_audio && !formats[1].audio_default);
+        assert_eq!(formats[1].id, "hls-audio-sound-en");
+        assert!(!formats[2].has_video && formats[2].has_audio && formats[2].audio_default);
+        assert_eq!(formats[2].id, "hls-audio-sound-en-2");
+        assert_eq!(formats[2].audio_language.as_deref(), Some("en"));
+        assert_eq!(formats[2].url, "https://cdn.example/v/english.m3u8");
+        assert_eq!(formats[3].url, "https://cdn.example/v/french.m3u8");
     }
 
     #[test]

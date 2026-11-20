@@ -243,6 +243,7 @@ async fn target(client: &Client, url: &Url) -> Result<Target> {
 /// `/pin/<id>/` (or `/pin/<title>--<id>/`), `/<user>/<board>/` or `/<user>/`.
 fn parse(url: &Url) -> Option<Target> {
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let valid_slug = |s: &&str| !matches!(*s, "." | "..") && !s.contains(['/', '\\']);
     match segments.as_slice() {
         ["pin", pin, ..] => {
             let id = pin.rsplit("--").next()?;
@@ -250,7 +251,7 @@ fn parse(url: &Url) -> Option<Target> {
                 .all(|b| b.is_ascii_digit())
                 .then(|| Target::Pin(id.to_owned()))
         }
-        [user, ..] if NOT_USERS.contains(user) => None,
+        [user, ..] if NOT_USERS.contains(user) || !valid_slug(user) => None,
         [user] | [user, "_saved" | "pins"] => Some(Target::User {
             username: (*user).to_owned(),
             created: false,
@@ -259,10 +260,12 @@ fn parse(url: &Url) -> Option<Target> {
             username: (*user).to_owned(),
             created: true,
         }),
-        [user, slug] | [user, slug, ..] if !slug.starts_with('_') => Some(Target::Board {
-            username: (*user).to_owned(),
-            slug: (*slug).to_owned(),
-        }),
+        [user, slug] | [user, slug, ..] if !slug.starts_with('_') && valid_slug(slug) => {
+            Some(Target::Board {
+                username: (*user).to_owned(),
+                slug: (*slug).to_owned(),
+            })
+        }
         _ => None,
     }
 }
@@ -497,7 +500,7 @@ async fn image_item(
     }
     // Some original objects are inaccessible even though Pinterest still serves
     // resized copies. Try its largest common image size before smaller previews.
-    if let Some(large) = large_image_url(&best_url) {
+    if let Some(large) = large_image_url(&original_url) {
         candidates.push((large, None, None));
     }
     for entry in entries {
@@ -654,6 +657,7 @@ mod tests {
             None
         );
         assert_eq!(target_of("https://www.pinterest.com/pin/abc/"), None);
+        assert_eq!(target_of("https://www.pinterest.com/alice/.."), None);
     }
 
     #[test]

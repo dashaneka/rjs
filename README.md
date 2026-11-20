@@ -75,7 +75,7 @@ rjs -b chrome "<instagram story link>"     # use your browser login
 
 Put links in quotes, so `&` in them doesn't confuse your terminal.
 
-Logins work with Chrome, Chromium, Brave, Edge and Firefox (`-b`), or a `cookies.txt` file (`--cookies`).
+Logins work with Chrome, Chromium, Brave, Edge and Firefox on Linux (`-b`), or a `cookies.txt` file on any OS (`--cookies`).
 
 ## Use it in your own code
 

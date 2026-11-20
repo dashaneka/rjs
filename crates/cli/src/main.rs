@@ -8,64 +8,94 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use rjs_core::{Client, DownloadOptions, Media, Result, Selection};
 
-/// Download videos and pictures from YouTube, TikTok, Instagram, Facebook, X and Pinterest.
+const EXAMPLES: &str = "\
+Examples:
+  rjs \"https://youtu.be/jNQXAC9IVRw\"          Grab a video in its best quality
+  rjs -i \"<link>\"                             Peek at formats without downloading
+  rjs --choose \"<link>\"                       Pick video/audio from a menu
+  rjs --audio \"<link>\"                        Just the soundtrack, please
+  rjs -f 720 \"<link>\"                         Cap at 720p (or -f 137+140 by ID)
+  rjs -o ~/Videos \"<link>\"                    Save somewhere tidier
+  rjs -l 10 \"https://www.tiktok.com/@name\"    Latest 10 posts from a profile
+  rjs -b chrome \"<instagram story link>\"      Borrow your browser logins";
+
+/// Grab videos and pictures from YouTube, TikTok, Instagram, Facebook, X and Pinterest.
 ///
-/// Also downloads videos from Pornhub, YouPorn, RedTube, Eporner, XVideos,
-/// XNXX, xHamster and SpankBang.
-///
-/// Give a post link to download it, or a TikTok profile or Pinterest board or
-/// profile link to download the profile picture and every post into a folder.
+/// Also handles Pornhub, YouPorn, RedTube, Eporner, XVideos, XNXX, xHamster and SpankBang.
+/// Hand it a post link to grab it, or a TikTok profile / Pinterest board to pull the whole stash.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, after_help = EXAMPLES)]
 struct Args {
-    /// Post or profile links.
+    /// Post, video, board, or profile links (quote links with `&` so your shell behaves).
     #[arg(required = true, value_name = "LINK")]
     links: Vec<String>,
 
-    /// Folder to save into.
-    #[arg(short, long, default_value = ".", value_name = "DIR")]
-    output: PathBuf,
-
-    /// Show details and available formats without downloading.
-    #[arg(short, long)]
+    /// Show details and available formats without downloading anything.
+    #[arg(short, long, help_heading = "Quality & inspection")]
     info: bool,
 
-    /// Quality, format ID, audio, video, or VIDEO_ID+AUDIO_ID (default: best).
-    #[arg(short, long)]
-    format: Option<String>,
-
-    /// Show formats and ask which video/audio to download (Enter picks best).
-    #[arg(long, conflicts_with_all = ["format", "audio", "info"])]
+    /// Show the format menu and let you pick (Enter = best).
+    #[arg(
+        long,
+        conflicts_with_all = ["format", "audio", "info"],
+        help_heading = "Quality & inspection"
+    )]
     choose: bool,
 
-    /// Download the best separate audio stream only.
-    #[arg(long, conflicts_with = "format")]
+    /// Quality, format ID, `audio`, `video`, or `VIDEO_ID+AUDIO_ID` (default: best).
+    #[arg(short, long, help_heading = "Quality & inspection")]
+    format: Option<String>,
+
+    /// Grab only the best separate audio stream.
+    #[arg(long, conflicts_with = "format", help_heading = "Quality & inspection")]
     audio: bool,
 
-    /// Download only the profile picture (TikTok or Pinterest links).
-    #[arg(short, long)]
-    avatar: bool,
+    /// Folder to save files into.
+    #[arg(
+        short,
+        long,
+        default_value = ".",
+        value_name = "DIR",
+        help_heading = "Saving"
+    )]
+    output: PathBuf,
 
-    /// For profile links: download at most this many posts, newest first.
-    #[arg(short, long, value_name = "N")]
-    limit: Option<usize>,
-
-    /// Use the logins from a browser: chrome, chromium, brave, edge or firefox.
-    /// Add a profile after a colon, e.g. "chrome:Profile 1".
-    #[arg(short = 'b', long, value_name = "BROWSER", conflicts_with = "cookies")]
-    cookies_from_browser: Option<String>,
-
-    /// Use the logins from a cookies.txt file (Netscape format).
-    #[arg(long, value_name = "FILE")]
-    cookies: Option<PathBuf>,
-
-    /// Download again even if the file already exists.
-    #[arg(long)]
+    /// Re-download even if the file is already sitting there.
+    #[arg(long, help_heading = "Saving")]
     force: bool,
 
-    /// Parallel connections per file.
-    #[arg(short, long, default_value_t = 8, value_parser = clap::value_parser!(u16).range(1..=32))]
+    /// Parallel connections per file (more = faster, up to a point).
+    #[arg(
+        short,
+        long,
+        default_value_t = 8,
+        value_parser = clap::value_parser!(u16).range(1..=32),
+        help_heading = "Saving"
+    )]
     connections: u16,
+
+    /// Grab only the profile picture (TikTok or Pinterest).
+    #[arg(short, long, help_heading = "Profiles & boards")]
+    avatar: bool,
+
+    /// For profiles & boards: stop after N posts, newest first.
+    #[arg(short, long, value_name = "N", help_heading = "Profiles & boards")]
+    limit: Option<usize>,
+
+    /// Borrow logins from a browser: chrome, chromium, brave, edge, or firefox.
+    /// Append `:Profile 1` for a specific profile (Linux only).
+    #[arg(
+        short = 'b',
+        long,
+        value_name = "BROWSER",
+        conflicts_with = "cookies",
+        help_heading = "Logins"
+    )]
+    cookies_from_browser: Option<String>,
+
+    /// Load logins from a Netscape `cookies.txt` file.
+    #[arg(long, value_name = "FILE", help_heading = "Logins")]
+    cookies: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -93,19 +123,15 @@ async fn main() -> ExitCode {
             },
             skip_existing: !args.force,
         },
-        totals: ui::Totals {
-            saved: 0,
-            skipped: 0,
-            failed: 0,
-            bytes: 0,
-        },
+        totals: ui::Totals::default(),
         client,
         args,
     };
     let started = Instant::now();
 
     let mut link_failed = false;
-    for link in &session.args.links.clone() {
+    let links = session.args.links.clone();
+    for link in &links {
         if let Err(e) = session.run(link).await {
             ui::failed(link, &e);
             link_failed = true;
@@ -143,7 +169,9 @@ impl Session {
     }
 
     async fn post(&mut self, link: &str) -> Result<()> {
+        let spin = ui::Spinner::new("Peeking at the link…");
         let items = rjs_core::extract(&self.client, link).await?;
+        drop(spin);
         ui::post_header(&items[0], items.len());
 
         let output = self.args.output.clone();
@@ -159,7 +187,9 @@ impl Session {
     }
 
     async fn avatar(&mut self, link: &str) -> Result<()> {
+        let spin = ui::Spinner::new("Tracking down the profile picture…");
         let avatar = rjs_core::avatar(&self.client, link).await?;
+        drop(spin);
         ui::post_header(&avatar, 1);
         if self.args.info {
             ui::media_info(&avatar, Some("avatar"));
@@ -171,16 +201,18 @@ impl Session {
     }
 
     async fn profile(&mut self, link: &str) -> Result<()> {
+        let spin = ui::Spinner::new("Scouting the profile…");
         let mut profile = rjs_core::profile(&self.client, link).await?;
+        drop(spin);
         ui::profile_header(&profile);
         if self.args.info {
             ui::hint(
-                "Run without --info to download the profile picture and every post, or add --limit N.",
+                "Drop --info to download the avatar and everything here (or add --limit N if you value your disk space).",
             );
             return Ok(());
         }
 
-        let dir = self.args.output.join(&profile.username);
+        let dir = safe_profile_dir(&self.args.output, &profile.username);
         create_dir(&dir)?;
         if let Some(avatar) = profile.avatar.take() {
             self.save(&avatar, "avatar", &dir).await;
@@ -189,7 +221,17 @@ impl Session {
         let limit = self.args.limit.unwrap_or(usize::MAX);
         let mut posts = 0;
         let mut last_post = None;
-        'pages: while let Some(page) = profile.next_page(&self.client).await? {
+        'pages: loop {
+            let spin = ui::Spinner::new(if posts == 0 {
+                "Fetching the first batch of posts…"
+            } else {
+                "Flipping to the next page…"
+            });
+            let page = profile.next_page(&self.client).await?;
+            drop(spin);
+            let Some(page) = page else {
+                break;
+            };
             for media in &page {
                 // Slideshow pictures share their post's ID prefix and count as one post.
                 let post = media.id.split('_').next().map(str::to_owned);
@@ -209,9 +251,9 @@ impl Session {
 
         if posts == 0 {
             ui::note(if profile.private {
-                "This account is private, so its posts can't be listed."
+                "This account is locked tight (private), so its posts are off-limits."
             } else {
-                "No posts found."
+                "Nothing here — this account is a ghost town."
             });
         }
         Ok(())
@@ -286,28 +328,66 @@ fn create_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(rjs_core::Error::Io)
 }
 
+/// Joins a profile/board name onto `base` without letting `..` or absolute
+/// segments escape the output directory.
+fn safe_profile_dir(base: &Path, username: &str) -> PathBuf {
+    let mut dir = base.to_path_buf();
+    let mut added = false;
+    for part in username.split(['/', '\\']) {
+        let clean: String = part
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(100)
+            .collect();
+        let clean = clean.trim_matches('.');
+        if !clean.is_empty() {
+            dir.push(clean);
+            added = true;
+        }
+    }
+    if !added {
+        dir.push("profile");
+    }
+    dir
+}
+
 /// A prompt is optional; normal downloads never wait for input.
 fn choose_format(media: &Media) -> Result<Option<String>> {
+    if media.best().is_none() {
+        return Err(rjs_core::Error::Extract {
+            platform: media.platform,
+            message: "nothing downloadable found".into(),
+        });
+    }
     if !std::io::stdin().is_terminal() {
         return Err(rjs_core::Error::Stream(
-            "--choose needs a terminal; use --info and -f instead".into(),
+            "--choose needs an interactive terminal (I can't read minds yet); use --info and -f instead"
+                .into(),
         ));
     }
     ui::media_info(media, None);
-    ui::note("Pick a quality or ID. audio = sound only, video = silent video.");
-    ui::note("To pick both streams: VIDEO_ID+AUDIO_ID. To keep video only: VIDEO_ID+none.");
+    ui::note("Enter = best  ·  audio = soundtrack only  ·  video = silent video");
+    ui::note("Mix & match: VIDEO_ID+AUDIO_ID  ·  Video without sound: VIDEO_ID+none");
     loop {
-        print!("  Your choice [best]: ");
+        print!("  Pick your poison [best]: ");
         std::io::stdout().flush()?;
         let mut input = String::new();
         if std::io::stdin().read_line(&mut input)? == 0 {
-            return Err(rjs_core::Error::Stream("No choice received".into()));
+            return Err(rjs_core::Error::Stream(
+                "Left me hanging (no choice received)".into(),
+            ));
         }
         let input = input.trim();
         let choice = if input.is_empty() { None } else { Some(input) };
         match media.select(choice) {
             Ok(_) => return Ok(choice.map(str::to_owned)),
-            Err(_) => ui::note("That choice isn't available. Pick one from the table."),
+            Err(_) => ui::note("Not on the menu — pick a quality or ID from the table above."),
         }
     }
 }
@@ -333,5 +413,38 @@ mod tests {
         assert!(Args::try_parse_from(["rjs", "--choose", "--audio", "link"]).is_err());
         assert!(Args::try_parse_from(["rjs", "--choose", "-f", "137", "link"]).is_err());
         assert!(Args::try_parse_from(["rjs", "--choose", "--info", "link"]).is_err());
+    }
+
+    #[test]
+    fn profile_dir_never_escapes_output_folder() {
+        let base = Path::new("/tmp/out");
+        assert_eq!(safe_profile_dir(base, "alice"), Path::new("/tmp/out/alice"));
+        assert_eq!(
+            safe_profile_dir(base, "alice/my-board"),
+            Path::new("/tmp/out/alice/my-board")
+        );
+        assert_eq!(
+            safe_profile_dir(base, "../etc/passwd"),
+            Path::new("/tmp/out/etc/passwd")
+        );
+        assert_eq!(
+            safe_profile_dir(base, "../../.."),
+            Path::new("/tmp/out/profile")
+        );
+    }
+
+    #[test]
+    fn choose_format_fails_fast_when_media_has_no_formats() {
+        let media = Media {
+            platform: rjs_core::Platform::X,
+            kind: rjs_core::MediaKind::Video,
+            id: "1".into(),
+            title: None,
+            author: None,
+            thumbnail: None,
+            duration: None,
+            formats: vec![],
+        };
+        assert!(choose_format(&media).is_err());
     }
 }

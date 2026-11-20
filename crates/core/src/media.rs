@@ -117,7 +117,7 @@ impl Format {
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let ext = ["webp", "png", "gif", "jpeg", "heic"]
+        let ext = ["webp", "png", "gif", "jpeg", "heic", "avif"]
             .into_iter()
             .find(|ext| path.ends_with(&format!(".{ext}")) || path.contains(&format!(".{ext}~")))
             .unwrap_or("jpg");
@@ -516,6 +516,7 @@ mod tests {
             ext("https://pbs.twimg.com/media/abc?format=jpg&name=orig"),
             "jpg"
         );
+        assert_eq!(ext("https://i.pinimg.com/originals/a/b/c.avif"), "avif");
     }
 
     #[test]

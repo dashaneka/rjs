@@ -8,7 +8,7 @@ use reqwest::header::USER_AGENT;
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 
-use super::{dimension, number, segment_after, text, title_from_caption};
+use super::{dimension, number, segment_after, text, title_from_caption, unique_ids};
 use crate::error::fail;
 use crate::{Client, Format, Media, MediaKind, Platform, Result};
 
@@ -53,9 +53,17 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
     Ok(items
         .iter()
         .enumerate()
-        .map(|(i, item)| {
+        .filter_map(|(i, item)| {
             let is_photo = item["type"] == "photo";
-            Media {
+            let formats = if is_photo {
+                photo_format(item).into_iter().collect()
+            } else {
+                formats(item)
+            };
+            if formats.is_empty() {
+                return None;
+            }
+            Some(Media {
                 platform: Platform::X,
                 kind: if is_photo {
                     MediaKind::Image
@@ -71,12 +79,8 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
                 author: text(&tweet, "/user/screen_name"),
                 thumbnail: text(item, "/media_url_https"),
                 duration: number(item, "/video_info/duration_millis").map(|ms| ms as f64 / 1000.0),
-                formats: if is_photo {
-                    photo_format(item).into_iter().collect()
-                } else {
-                    formats(item)
-                },
-            }
+                formats,
+            })
         })
         .collect())
 }
@@ -134,7 +138,7 @@ fn photo_format(photo: &Value) -> Option<Format> {
 
 fn formats(video: &Value) -> Vec<Format> {
     let has_audio = video["type"] != "animated_gif";
-    video
+    let mut found: Vec<Format> = video
         .pointer("/video_info/variants")
         .and_then(Value::as_array)
         .into_iter()
@@ -167,7 +171,9 @@ fn formats(video: &Value) -> Vec<Format> {
             }
             f
         })
-        .collect()
+        .collect();
+    unique_ids(&mut found);
+    found
 }
 
 /// The embed API wants a token but accepts any short base-36 string.
@@ -230,13 +236,15 @@ mod tests {
             "video_info": { "variants": [
                 { "content_type": "application/x-mpegURL", "url": "https://v/pl.m3u8" },
                 { "content_type": "video/mp4", "bitrate": 832000, "url": "https://v/vid/540x540/a.mp4" },
+                { "content_type": "video/mp4", "bitrate": 1200000, "url": "https://v/vid/540x540/b.mp4" },
             ]}
         });
         let f = formats(&video);
-        assert_eq!(f.len(), 1);
+        assert_eq!(f.len(), 2);
         assert_eq!(
             (f[0].width, f[0].height, f[0].id.as_str()),
             (Some(540), Some(540), "540p")
         );
+        assert_eq!(f[1].id, "540p-1200k");
     }
 }

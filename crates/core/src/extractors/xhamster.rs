@@ -135,6 +135,9 @@ fn decipher(value: &str) -> Option<String> {
 
 /// Byte 0 picks the generator, bytes 1–4 seed it, and the rest is XORed with its output.
 fn decipher_hex(hex: &str) -> Option<String> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
     let bytes: Vec<u8> = (0..hex.len() / 2)
         .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16))
         .collect::<std::result::Result<_, _>>()
@@ -246,6 +249,7 @@ mod tests {
             );
         }
         assert_eq!(decipher_hex("08b168de3a00"), None);
+        assert_eq!(decipher_hex("01eb32a4f8262"), None);
     }
 
     #[test]

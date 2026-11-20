@@ -91,7 +91,13 @@ impl Client {
             .filter(|c| crate::cookies::for_supported_site(&c.domain))
         {
             let host = c.domain.trim_start_matches('.');
-            let path = if c.path.starts_with('/') {
+            if c.name.is_empty()
+                || c.name.contains([';', '=', '\r', '\n'])
+                || c.value.contains([';', '\r', '\n'])
+            {
+                continue;
+            }
+            let path = if c.path.starts_with('/') && !c.path.contains([';', '\r', '\n']) {
                 c.path.as_str()
             } else {
                 "/"
@@ -273,6 +279,10 @@ mod tests {
             cookie(".instagram.com", "sessionid"),
             cookie("www.tiktok.com", "tt"),
             cookie(".example.com", "other"),
+            Cookie {
+                value: "a; Domain=evil.com".into(),
+                ..cookie(".instagram.com", "bad")
+            },
         ]);
         assert_eq!(added, 2);
 

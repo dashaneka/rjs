@@ -1,15 +1,19 @@
 //! YouTube's player API. Requests and downloads stay inside rjs: no helper
 //! executable, JavaScript runtime, or third-party extraction service.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use regex::Regex;
 use reqwest::Url;
 use serde_json::{Value, json};
+use sha1::{Digest, Sha1};
 
 use super::{dimension, number, text};
 use crate::error::fail;
-use crate::{Client, Format, Media, MediaKind, Platform, Result};
+use crate::{Client, Error, Format, Media, MediaKind, Platform, Result};
 
 const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player";
+const ORIGIN: &str = "https://www.youtube.com";
 // VisionOS exposes ordinary URLs without a JS challenge. Android is still
 // useful for videos (including made-for-kids videos) that VisionOS refuses.
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -26,7 +30,10 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
     let watch = format!("https://www.youtube.com/watch?v={id}&hl=en");
     let page = client.page(&watch).await.ok();
     let visitor = page.as_ref().and_then(|p| visitor_data(&p.html));
+    let auth = sapisidhash_header(client);
     let mut last_status = None;
+    let mut last_reason = None;
+    let mut last_error: Option<Error> = None;
     for context in player_clients() {
         let ua = context["userAgent"].as_str().unwrap();
         let (client_number, version) = if context["clientName"] == "VISIONOS" {
@@ -38,18 +45,40 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
             .http
             .post(PLAYER)
             .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+            .header(reqwest::header::ORIGIN, ORIGIN)
             .header("X-Youtube-Client-Name", client_number)
             .header("X-Youtube-Client-Version", version);
         if let Some(visitor) = &visitor {
             request = request.header("X-Goog-Visitor-Id", visitor);
         }
-        let response: Value = request.json(&json!({
-            "context": {"client": context}, "videoId": id,
-            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
-            "contentCheckOk": true, "racyCheckOk": true
-        })).send().await?.error_for_status()?.json().await?;
+        if let Some(auth) = &auth {
+            request = request
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .header("X-Origin", ORIGIN);
+        }
+        let response: Value = match async {
+            request
+                .json(&json!({
+                    "context": {"client": context}, "videoId": id,
+                    "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
+                    "contentCheckOk": true, "racyCheckOk": true
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await
+        }
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(error.into());
+                continue;
+            }
+        };
         last_status = text(&response, "/playabilityStatus/status");
+        last_reason = text(&response, "/playabilityStatus/reason");
         if last_status.as_deref() != Some("OK") {
             continue;
         }
@@ -92,16 +121,35 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
             return Ok(vec![media]);
         }
     }
+    if last_status.is_none()
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
     let message = match last_status.as_deref() {
-        Some("LOGIN_REQUIRED") => "this video needs a login or YouTube is blocking this connection",
-        Some("UNPLAYABLE" | "ERROR") => {
-            "this video is unavailable, private, removed, or restricted"
-        }
-        _ => {
-            "YouTube didn't provide ordinary download URLs; protected or SABR-only streams aren't supported yet"
-        }
+        Some("LOGIN_REQUIRED") => last_reason.unwrap_or_else(|| {
+            "this video needs a login or YouTube is blocking this connection".into()
+        }),
+        Some("UNPLAYABLE" | "ERROR") => last_reason
+            .unwrap_or_else(|| "this video is unavailable, private, removed, or restricted".into()),
+        _ => "YouTube didn't provide ordinary download URLs; protected or SABR-only streams aren't supported yet".into(),
     };
     Err(fail(Platform::YouTube, message))
+}
+
+fn sapisidhash_header(client: &Client) -> Option<String> {
+    let site = Url::parse(ORIGIN).ok()?;
+    let sapisid = client
+        .cookie(&site, "__Secure-3PAPISID")
+        .or_else(|| client.cookie(&site, "SAPISID"))?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(sapisidhash(&sapisid, ORIGIN, now))
+}
+
+fn sapisidhash(sapisid: &str, origin: &str, timestamp: u64) -> String {
+    let digest = Sha1::digest(format!("{timestamp} {sapisid} {origin}").as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("SAPISIDHASH {timestamp}_{hex}")
 }
 
 fn player_clients() -> Vec<Value> {
@@ -357,5 +405,12 @@ mod tests {
             assert!(read_format(&value, "ua").is_none());
         }
         assert!(read_format(&base, "ua").is_some());
+    }
+
+    #[test]
+    fn builds_sapisidhash_header() {
+        let header = sapisidhash("secret", "https://www.youtube.com", 1_700_000_000);
+        assert!(header.starts_with("SAPISIDHASH 1700000000_"));
+        assert_eq!(header.len(), "SAPISIDHASH 1700000000_".len() + 40);
     }
 }

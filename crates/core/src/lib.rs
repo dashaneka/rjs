@@ -1,5 +1,5 @@
-//! Find and download videos and pictures from TikTok, Instagram, Facebook, X, Pinterest
-//! and a handful of adult video sites.
+//! Find and download videos and pictures from YouTube, TikTok, Instagram, Facebook, X,
+//! Pinterest and a handful of adult video sites.
 //!
 //! ```no_run
 //! # async fn run() -> rjs_core::Result<()> {

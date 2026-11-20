@@ -200,12 +200,17 @@ async fn page_data(client: &Client, url: &Url) -> Result<Value> {
     // Short links (vm.tiktok.com, /t/...) redirect to the full page.
     let mut page = client.page(url.as_str()).await?;
     if !PAGE_DATA.is_match(&page.html) && page.html.contains(r#"id="cs""#) {
-        let answer = challenge::solve(&page.html).ok_or_else(|| {
-            fail(
-                Platform::TikTok,
-                "TikTok showed a check page rjs couldn't get past; try again later or from another network",
-            )
-        })?;
+        let html = page.html.clone();
+        let answer = tokio::task::spawn_blocking(move || challenge::solve(&html))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                fail(
+                    Platform::TikTok,
+                    "TikTok showed a check page rjs couldn't get past; try again later or from another network",
+                )
+            })?;
         let site = Url::parse("https://www.tiktok.com/").expect("valid URL");
         for (name, value) in &answer {
             client.set_cookie(
