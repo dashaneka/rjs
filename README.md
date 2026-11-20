@@ -1,6 +1,6 @@
 # rjs
 
-A small, fast downloader for **TikTok, Instagram, Facebook, X and Pinterest**. One file, about 4 MB, no Python, no yt-dlp.
+A small, fast downloader for **YouTube, TikTok, Instagram, Facebook, X and Pinterest**. One Rust executable, no Python, no yt-dlp.
 
 ```bash
 rjs "https://www.tiktok.com/@scout2015/video/6718335390845095173"
@@ -8,6 +8,7 @@ rjs "https://www.tiktok.com/@scout2015/video/6718335390845095173"
 
 ## What it can grab
 
+- **YouTube**: individual public videos and Shorts, including `youtu.be` and embedded links; available qualities and separate video/audio streams
 - **X**: videos, GIFs, photos
 - **TikTok**: videos, photo slideshows, profile pictures, whole profiles
 - **Instagram**: posts, reels, carousels (stories and highlights need your login)
@@ -36,12 +37,35 @@ cargo build --release
 
 Optional: install [ffmpeg](https://ffmpeg.org). It joins Instagram's separate video and sound, and turns streamed videos (like xHamster) into a normal `.mp4`. Without it you get a `.ts` file, which most players still open.
 
+YouTube also needs FFmpeg when your chosen quality has separate video and audio.
+Separate audio/video choices require those streams to be offered by the site;
+a single video ID adds the best audio automatically. Merging copies the streams
+without reducing their quality.
+Its extractor is native Rust and uses a watch-page visitor session plus the
+VisionOS player API, with Android as a fallback for unsupported videos. It reads
+direct streams and HLS qualities, including separate audio languages; the default
+audio track wins over alternate dubs, which you can select by their own IDs.
+No yt-dlp, JavaScript runtime, or extraction service is used. Playlists, channels, live
+streams, protected/signature-cipher URLs, and SABR-only streams aren't supported
+yet. YouTube may refuse some videos or connections; available quality varies.
+An `--info` result doesn't guarantee a complete download: YouTube's CDN can
+allow the first bytes and reject later chunks with `403`. rjs keeps the highest
+offered resolution (then prefers higher bitrate) by default and never
+automatically switches to 360p or another lower quality. A blocked stream fails; `--choose` lets you try another format.
+Existing files are skipped: use `--force` to replace an earlier lower-quality file.
+
 ## Use it
 
 ```bash
 rjs "<link>"                          # download a post
+rjs "https://youtu.be/jNQXAC9IVRw"      # a YouTube video
 rjs -i "<link>"                       # just show what's there
+rjs --choose "<link>"                 # choose video/audio interactively
+rjs --audio "<link>"                  # best separate audio only
+rjs -f video "<link>"                 # best silent video stream only
 rjs -f 720 "<link>"                   # pick a quality
+rjs -f 137+140 "<link>"               # pick video and audio IDs from --info
+rjs -f 137+none "<link>"              # selected silent video only
 rjs -o ~/Videos "<link>"              # save somewhere else
 rjs -l 20 "https://www.tiktok.com/@name"   # last 20 posts of a profile
 rjs -a "https://www.tiktok.com/@name"      # just the profile picture
@@ -56,6 +80,11 @@ Logins work with Chrome, Chromium, Brave, Edge and Firefox (`-b`), or a `cookies
 ## Use it in your own code
 
 The downloader lives in `crates/core` as the `rjs-core` library, so other Rust programs can use it too.
+
+## Telegram bot
+
+The [`rjs-bot`](rjs-bot/README.md) app lets you send a post link in Telegram and
+receive the downloaded videos and pictures as files. See its README for setup.
 
 ## Good to know
 

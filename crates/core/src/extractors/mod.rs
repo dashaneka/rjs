@@ -8,6 +8,7 @@ mod tiktok;
 mod x;
 mod xhamster;
 mod xvideos;
+mod youtube;
 
 use std::sync::LazyLock;
 
@@ -76,6 +77,7 @@ pub(crate) async fn avatar(client: &Client, input: &str) -> Result<Media> {
 pub(crate) async fn extract(client: &Client, input: &str) -> Result<Vec<Media>> {
     let (url, platform) = resolve(input)?;
     let media = match platform {
+        Platform::YouTube => youtube::extract(client, &url).await?,
         Platform::X => x::extract(client, &url).await?,
         Platform::TikTok => tiktok::extract(client, &url).await?,
         Platform::Instagram => instagram::extract(client, &url).await?,

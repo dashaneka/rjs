@@ -1,0 +1,361 @@
+//! YouTube's player API. Requests and downloads stay inside rjs: no helper
+//! executable, JavaScript runtime, or third-party extraction service.
+
+use regex::Regex;
+use reqwest::Url;
+use serde_json::{Value, json};
+
+use super::{dimension, number, text};
+use crate::error::fail;
+use crate::{Client, Format, Media, MediaKind, Platform, Result};
+
+const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player";
+// VisionOS exposes ordinary URLs without a JS challenge. Android is still
+// useful for videos (including made-for-kids videos) that VisionOS refuses.
+const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
+    let id = video_id(url).ok_or_else(|| {
+        fail(
+            Platform::YouTube,
+            "send a YouTube video or Shorts link; playlists and channels aren't supported",
+        )
+    })?;
+    // Keep the watch-page cookies and visitor header in the same HTTP session.
+    // Without this header VisionOS can return LOGIN_REQUIRED for public videos.
+    let watch = format!("https://www.youtube.com/watch?v={id}&hl=en");
+    let page = client.page(&watch).await.ok();
+    let visitor = page.as_ref().and_then(|p| visitor_data(&p.html));
+    let mut last_status = None;
+    for context in player_clients() {
+        let ua = context["userAgent"].as_str().unwrap();
+        let (client_number, version) = if context["clientName"] == "VISIONOS" {
+            ("101", "1.02")
+        } else {
+            ("3", context["clientVersion"].as_str().unwrap())
+        };
+        let mut request = client
+            .http
+            .post(PLAYER)
+            .header(reqwest::header::USER_AGENT, ua)
+            .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+            .header("X-Youtube-Client-Name", client_number)
+            .header("X-Youtube-Client-Version", version);
+        if let Some(visitor) = &visitor {
+            request = request.header("X-Goog-Visitor-Id", visitor);
+        }
+        let response: Value = request.json(&json!({
+            "context": {"client": context}, "videoId": id,
+            "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
+            "contentCheckOk": true, "racyCheckOk": true
+        })).send().await?.error_for_status()?.json().await?;
+        last_status = text(&response, "/playabilityStatus/status");
+        if last_status.as_deref() != Some("OK") {
+            continue;
+        }
+        if response["videoDetails"]["isLive"].as_bool() == Some(true) {
+            return Err(fail(
+                Platform::YouTube,
+                "live streams aren't supported; try a finished video",
+            ));
+        }
+        let mut media = read_media(&response, &id, ua);
+        // VisionOS can also offer higher-bitrate HLS qualities (e.g. itag 616).
+        // An HLS fetch failure must not discard otherwise usable direct URLs.
+        if let Some(manifest) =
+            text(&response, "/streamingData/hlsManifestUrl").filter(|url| media_url(url).is_some())
+        {
+            let headers = vec![("User-Agent".into(), ua.into())];
+            if let Ok(mut formats) =
+                crate::download::hls::formats(client, &manifest, &headers).await
+            {
+                for format in &mut formats {
+                    if !format.has_video {
+                        continue;
+                    }
+                    if let Some(itag) = Url::parse(&format.url).ok().and_then(|u| {
+                        let parts: Vec<_> = u.path_segments()?.collect();
+                        parts
+                            .windows(2)
+                            .find(|p| p[0] == "itag")
+                            .map(|p| p[1].to_owned())
+                    }) {
+                        format.id = format!("hls-{itag}");
+                    }
+                }
+                media.formats.extend(formats);
+            }
+        }
+        // Keep all offered resolutions. Don't mistake a first-byte probe for
+        // proof that the entire download will work, or silently lower quality.
+        if !media.formats.is_empty() {
+            return Ok(vec![media]);
+        }
+    }
+    let message = match last_status.as_deref() {
+        Some("LOGIN_REQUIRED") => "this video needs a login or YouTube is blocking this connection",
+        Some("UNPLAYABLE" | "ERROR") => {
+            "this video is unavailable, private, removed, or restricted"
+        }
+        _ => {
+            "YouTube didn't provide ordinary download URLs; protected or SABR-only streams aren't supported yet"
+        }
+    };
+    Err(fail(Platform::YouTube, message))
+}
+
+fn player_clients() -> Vec<Value> {
+    let mut contexts = vec![json!({
+        "clientName": "VISIONOS", "clientVersion": "1.02",
+        "deviceMake": "Apple", "deviceModel": "RealityDevice17,1",
+        "userAgent": VISION_UA, "osName": "visionOS", "osVersion": "26.5.23O471",
+        "hl": "en", "timeZone": "UTC", "utcOffsetMinutes": 0
+    })];
+    for version in ["20.10.38", "21.26.364"] {
+        contexts.push(json!({
+            "clientName": "ANDROID", "clientVersion": version,
+            "androidSdkVersion": 30,
+            "userAgent": format!("com.google.android.youtube/{version} (Linux; U; Android 11) gzip"),
+            "osName": "Android", "osVersion": "11", "hl": "en",
+            "timeZone": "UTC", "utcOffsetMinutes": 0
+        }));
+    }
+    contexts
+}
+
+fn visitor_data(html: &str) -> Option<String> {
+    // Decode JSON escapes rather than copying the raw HTML string into a header.
+    static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#""(?:VISITOR_DATA|visitorData)"\s*:\s*("(?:\\.|[^"\\])*")"#).unwrap()
+    });
+    PATTERN.captures_iter(html).find_map(|c| {
+        let value: String = serde_json::from_str(c.get(1)?.as_str()).ok()?;
+        (!value.is_empty() && !value.contains(['\r', '\n'])).then_some(value)
+    })
+}
+
+fn video_id(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let parts: Vec<_> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let id = if host == "youtu.be" || host.ends_with(".youtu.be") {
+        if parts.len() != 1 {
+            return None;
+        }
+        parts[0].to_owned()
+    } else {
+        match parts.as_slice() {
+            ["watch"] => url
+                .query_pairs()
+                .find(|(key, _)| key == "v")?
+                .1
+                .into_owned(),
+            ["shorts" | "embed" | "live" | "v", id] => (*id).to_owned(),
+            _ => return None,
+        }
+    };
+    (id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+    .then_some(id)
+}
+
+fn read_media(response: &Value, id: &str, ua: &str) -> Media {
+    let streaming = &response["streamingData"];
+    let formats = ["formats", "adaptiveFormats"]
+        .into_iter()
+        .flat_map(|key| streaming[key].as_array().into_iter().flatten())
+        .filter_map(|format| read_format(format, ua))
+        .collect();
+    Media {
+        platform: Platform::YouTube,
+        kind: MediaKind::Video,
+        id: id.into(),
+        title: text(response, "/videoDetails/title"),
+        author: text(response, "/videoDetails/author"),
+        thumbnail: response
+            .pointer("/videoDetails/thumbnail/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|list| list.last())
+            .and_then(|t| text(t, "/url")),
+        duration: number(response, "/videoDetails/lengthSeconds").map(|n| n as f64),
+        formats,
+    }
+}
+
+/// Never forward signed media requests outside YouTube's media hosts.
+fn media_url(url: &str) -> Option<Url> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    (parsed.scheme() == "https"
+        && (host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none())
+    .then_some(parsed)
+}
+
+fn read_format(value: &Value, ua: &str) -> Option<Format> {
+    if value["drmFamilies"]
+        .as_array()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let url = text(value, "/url")?;
+    media_url(&url)?;
+    let mime = text(value, "/mimeType")?;
+    let container = mime.split(';').next()?.trim();
+    let ext = match container {
+        "video/mp4" => "mp4",
+        "audio/mp4" => "m4a",
+        "video/webm" | "audio/webm" => "webm",
+        _ => return None,
+    };
+    let mut format = Format::mp4(number(value, "/itag")?.to_string(), url);
+    let track = &value["audioTrack"];
+    format.audio_language =
+        text(track, "/id").map(|id| id.split('.').next().unwrap_or(&id).to_owned());
+    format.audio_default = track["audioIsDefault"].as_bool().unwrap_or(false);
+    if let Some(track_id) = text(track, "/id") {
+        // Keep the default track's familiar itag; name alternate languages
+        // separately, so selecting an ID never chooses the first duplicate.
+        if !format.audio_default {
+            format.id.push('-');
+            format.id.push_str(&track_id);
+        }
+    }
+    if value["isDrc"].as_bool() == Some(true) {
+        format.id.push_str("-drc");
+    }
+    format.ext = ext.into();
+    format.width = dimension(value, "/width");
+    format.height = dimension(value, "/height");
+    format.bitrate = number(value, "/bitrate");
+    format.size = number(value, "/contentLength");
+    format.has_video = container.starts_with("video/");
+    format.has_audio = container.starts_with("audio/")
+        || value["audioQuality"].is_string()
+        || number(value, "/audioChannels").is_some();
+    format.codec = mime
+        .split("codecs=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .map(str::to_owned);
+    format.headers.push(("User-Agent".into(), ua.into()));
+    Some(format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_session_visitor_data_and_decodes_json_escapes() {
+        assert_eq!(
+            visitor_data(r#"ytcfg.set({"VISITOR_DATA":"guest\u003d"});"#).as_deref(),
+            Some("guest=")
+        );
+        assert_eq!(
+            visitor_data(r#"{"visitorData":"guest-session"}"#).as_deref(),
+            Some("guest-session")
+        );
+        assert_eq!(
+            visitor_data(r#"{"VISITOR_DATA":"","visitorData":"valid"}"#).as_deref(),
+            Some("valid")
+        );
+        assert!(visitor_data(r#"{"VISITOR_DATA":"bad\nheader"}"#).is_none());
+        assert!(visitor_data("<html>consent page</html>").is_none());
+    }
+
+    #[test]
+    fn audio_tracks_have_unique_ids_and_default_audio_beats_louder_dubs() {
+        let audio = |track, default, bitrate| {
+            json!({
+                "itag": 251, "url": "https://r1.googlevideo.com/audio",
+                "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": bitrate,
+                "audioTrack": {"id": track, "audioIsDefault": default}
+            })
+        };
+        let response = json!({"streamingData": {"adaptiveFormats": [
+            audio("en-US.4", true, 128000), audio("fr.10", false, 160000),
+            {"itag":137,"url":"https://r1.googlevideo.com/video", "mimeType":"video/mp4", "width":1920,"height":1080}
+        ]}});
+        let media = read_media(&response, "jNQXAC9IVRw", "test-agent");
+        assert_eq!(media.formats[0].id, "251");
+        assert_eq!(media.formats[1].id, "251-fr.10");
+        assert_eq!(media.formats[0].audio_language.as_deref(), Some("en-US"));
+        assert!(
+            matches!(media.best(), Some(crate::Selection::Merge { audio, .. }) if audio.id == "251")
+        );
+        assert!(
+            matches!(media.choose("137+251-fr.10"), Some(crate::Selection::Merge { audio, .. }) if audio.audio_language.as_deref() == Some("fr"))
+        );
+    }
+
+    #[test]
+    fn reads_video_short_embed_and_replay_links() {
+        for url in [
+            "https://youtu.be/jNQXAC9IVRw?t=2",
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123",
+            "https://m.youtube.com/shorts/jNQXAC9IVRw",
+            "https://www.youtube-nocookie.com/embed/jNQXAC9IVRw",
+            "https://youtube.com/live/jNQXAC9IVRw",
+        ] {
+            assert_eq!(
+                video_id(&Url::parse(url).unwrap()).as_deref(),
+                Some("jNQXAC9IVRw")
+            );
+        }
+        for url in [
+            "https://youtube.com/playlist?list=PL123",
+            "https://youtube.com/@name",
+            "https://youtube.com/watch?v=bad",
+            "https://youtu.be/jNQXAC9IVRw/extra",
+        ] {
+            assert!(video_id(&Url::parse(url).unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn reads_muxed_and_separate_streams_for_quality_selection() {
+        let response = json!({"videoDetails":{"lengthSeconds":"19"}, "streamingData": {
+            "formats":[{"itag":18,"url":"https://r1.googlevideo.com/videoplayback?sig=abc", "mimeType":"video/mp4; codecs=\"avc1, mp4a\"", "width":640,"height":360,"audioQuality":"AUDIO_QUALITY_LOW"}],
+            "adaptiveFormats":[{"itag":137,"url":"https://r1.googlevideo.com/high", "mimeType":"video/mp4; codecs=\"avc1\"", "width":1920,"height":1080,"contentLength":"2000"},
+                {"itag":140,"url":"https://r1.googlevideo.com/audio", "mimeType":"audio/mp4; codecs=\"mp4a\"", "bitrate":128000,"contentLength":"500"}]
+        }});
+        let media = read_media(&response, "jNQXAC9IVRw", "test-agent");
+        assert_eq!(media.duration, Some(19.0));
+        assert_eq!(media.formats.len(), 3);
+        assert_eq!(media.formats[1].size, Some(2000));
+        assert_eq!(media.formats[2].ext, "m4a");
+        assert!(matches!(media.best(), Some(crate::Selection::Merge { .. })));
+        assert!(matches!(
+            media.choose("360"),
+            Some(crate::Selection::Single(_))
+        ));
+        assert_eq!(
+            media.formats[0].headers,
+            [("User-Agent".into(), "test-agent".into())]
+        );
+    }
+
+    #[test]
+    fn skips_protected_cipher_missing_urls_and_foreign_hosts() {
+        let base = json!({"itag":18,"url":"https://r1.googlevideo.com/video","mimeType":"video/mp4","audioQuality":"low"});
+        for replacement in [
+            json!({"url":"http://r1.googlevideo.com/video"}),
+            json!({"url":"https://googlevideo.com.evil.test/video"}),
+            json!({"drmFamilies":["WIDEVINE"]}),
+            json!({"url":null,"signatureCipher":"s=secret"}),
+            json!({"mimeType":"application/unknown"}),
+        ] {
+            let mut value = base.clone();
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(replacement.as_object().unwrap().clone());
+            assert!(read_format(&value, "ua").is_none());
+        }
+        assert!(read_format(&base, "ua").is_some());
+    }
+}

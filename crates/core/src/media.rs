@@ -47,6 +47,10 @@ pub struct Format {
     pub size: Option<u64>,
     pub has_video: bool,
     pub has_audio: bool,
+    /// Language code when a site offers multiple audio tracks.
+    pub audio_language: Option<String>,
+    /// Whether the site marks this as its default audio track.
+    pub audio_default: bool,
     /// Video codec as reported by the site, when it says.
     pub codec: Option<String>,
     pub protocol: Protocol,
@@ -89,6 +93,8 @@ impl Format {
             size: None,
             has_video: true,
             has_audio: true,
+            audio_language: None,
+            audio_default: false,
             codec: None,
             protocol: Protocol::Http,
             headers: Vec::new(),
@@ -123,8 +129,7 @@ impl Format {
         }
     }
 
-    /// H.265/HEVC files don't open in every player (Windows needs an extra codec),
-    /// so they only win when nothing else is available.
+    /// Prefer broadly supported codecs when resolution is equal.
     fn plays_everywhere(&self) -> bool {
         let codec = self
             .codec
@@ -152,20 +157,21 @@ impl Format {
         }
     }
 
-    /// At the same picture size, a single file beats HLS because it can resume.
-    fn rank(&self) -> (bool, u64, bool, u64) {
+    /// Resolution comes first; then default audio, compatibility and bitrate.
+    fn rank(&self) -> (u64, bool, bool, u64, bool) {
         (
-            self.plays_everywhere(),
             self.pixels(),
-            self.protocol == Protocol::Http,
+            self.audio_default,
+            self.plays_everywhere(),
             self.bitrate.unwrap_or(0),
+            self.protocol == Protocol::Http,
         )
     }
 }
 
 impl Media {
     /// Picks the highest quality, preferring files that already contain both video and
-    /// audio unless separate streams give a sharper picture.
+    /// audio unless separate streams offer better resolution or bitrate.
     pub fn best(&self) -> Option<Selection<'_>> {
         let best = |keep: fn(&Format) -> bool| {
             self.formats
@@ -173,7 +179,7 @@ impl Media {
                 .filter(|f| keep(f))
                 .max_by_key(|f| f.rank())
         };
-        let picture = |f: &Format| (f.plays_everywhere(), f.pixels());
+        let picture = |f: &Format| f.rank();
 
         match (
             best(|f| f.has_video && f.has_audio),
@@ -211,10 +217,40 @@ impl Media {
 
     /// Picks a format by its ID (e.g. `play`, `hd`), or by quality: `720` or `720p`
     /// matches the video's shorter side, so it works for portrait videos too.
+    /// `audio` / `video` select the best separate stream without merging.
+    /// `VIDEO_ID+AUDIO_ID` selects both streams; `VIDEO_ID+none` keeps video only.
     pub fn choose(&self, wanted: &str) -> Option<Selection<'_>> {
         let wanted = wanted.trim();
         if wanted.eq_ignore_ascii_case("best") {
             return self.best();
+        }
+        if wanted.eq_ignore_ascii_case("audio") || wanted.eq_ignore_ascii_case("video") {
+            let audio = wanted.eq_ignore_ascii_case("audio");
+            return self
+                .formats
+                .iter()
+                .filter(|f| {
+                    if audio {
+                        f.has_audio && !f.has_video
+                    } else {
+                        f.has_video && !f.has_audio
+                    }
+                })
+                .max_by_key(|f| f.rank())
+                .map(Selection::Single);
+        }
+        if let Some((video_id, audio_id)) = wanted.split_once('+') {
+            let video = self
+                .formats
+                .iter()
+                .find(|f| f.has_video && f.id.eq_ignore_ascii_case(video_id.trim()))?;
+            if audio_id.trim().eq_ignore_ascii_case("none") {
+                return (!video.has_audio).then_some(Selection::Single(video));
+            }
+            let audio = self.formats.iter().find(|f| {
+                f.has_audio && !f.has_video && f.id.eq_ignore_ascii_case(audio_id.trim())
+            })?;
+            return (!video.has_audio).then_some(Selection::Merge { video, audio });
         }
         if let Some(f) = self
             .formats
@@ -305,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn prefers_h264_over_higher_resolution_hevc() {
+    fn resolution_beats_codec_compatibility() {
         let hevc = Format {
             codec: Some("h265_hvc1".into()),
             ..sized("hevc", 720, 1280)
@@ -315,7 +351,7 @@ mod tests {
             ..sized("h264", 576, 1024)
         };
         let m = media(vec![hevc, h264]);
-        assert!(matches!(m.best(), Some(Selection::Single(f)) if f.id == "h264"));
+        assert!(matches!(m.best(), Some(Selection::Single(f)) if f.id == "hevc"));
     }
 
     #[test]
@@ -336,7 +372,7 @@ mod tests {
         assert_eq!(id("PLAY").as_deref(), Some("play"));
         assert_eq!(id("720").as_deref(), Some("adapt_lower_720_1"));
         assert_eq!(id("576p").as_deref(), Some("play"));
-        assert_eq!(id("best").as_deref(), Some("play"));
+        assert_eq!(id("best").as_deref(), Some("adapt_lower_720_1"));
         assert_eq!(id("1080"), None);
         assert_eq!(id("nope"), None);
     }
@@ -386,6 +422,83 @@ mod tests {
             audio,
         ]);
         assert!(matches!(m.best(), Some(Selection::Single(f)) if f.id == "muxed"));
+    }
+
+    #[test]
+    fn higher_bitrate_hls_video_can_win_at_the_same_resolution() {
+        let direct = Format {
+            bitrate: Some(2000000),
+            has_audio: false,
+            ..sized("137", 1920, 1080)
+        };
+        let hls = Format {
+            bitrate: Some(3700000),
+            protocol: Protocol::Hls,
+            ..direct.clone()
+        };
+        let audio = Format {
+            has_video: false,
+            ..Format::mp4("251", "audio")
+        };
+        let m = media(vec![
+            direct,
+            Format {
+                id: "hls-616".into(),
+                ..hls
+            },
+            audio,
+        ]);
+        assert!(matches!(m.best(), Some(Selection::Merge { video, .. }) if video.id == "hls-616"));
+    }
+
+    #[test]
+    fn users_can_choose_audio_video_or_a_specific_pair() {
+        let video = Format {
+            has_audio: false,
+            ..sized("137", 1920, 1080)
+        };
+        let low_video = Format {
+            has_audio: false,
+            ..sized("136", 1280, 720)
+        };
+        let audio = |id, bitrate| Format {
+            has_video: false,
+            bitrate: Some(bitrate),
+            ..Format::mp4(id, id)
+        };
+        let m = media(vec![
+            sized("18", 640, 360),
+            low_video,
+            video,
+            audio("140", 128000),
+            audio("251", 160000),
+        ]);
+        assert!(
+            matches!(m.select(None).unwrap(), Selection::Merge { video, audio } if video.id == "137" && audio.id == "251")
+        );
+        assert!(matches!(m.choose("audio"), Some(Selection::Single(f)) if f.id == "251"));
+        assert!(matches!(m.choose("video"), Some(Selection::Single(f)) if f.id == "137"));
+        assert!(
+            matches!(m.choose("136+140"), Some(Selection::Merge { video, audio }) if video.id == "136" && audio.id == "140")
+        );
+        assert!(matches!(m.choose("137+none"), Some(Selection::Single(f)) if f.id == "137"));
+        assert!(
+            matches!(m.choose("137"), Some(Selection::Merge { audio, .. }) if audio.id == "251")
+        );
+        for invalid in [
+            "137+18",
+            "140+251",
+            "18+140",
+            "missing+140",
+            "137+missing",
+            "18+none",
+            "137+140+251",
+        ] {
+            assert!(m.choose(invalid).is_none(), "{invalid}");
+        }
+        let muxed_only = media(vec![sized("18", 640, 360)]);
+        assert!(muxed_only.choose("audio").is_none());
+        assert!(muxed_only.choose("video").is_none());
     }
 
     #[test]

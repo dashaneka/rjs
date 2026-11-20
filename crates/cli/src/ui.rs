@@ -20,6 +20,7 @@ fn width() -> usize {
 fn badge(platform: Platform) -> StyledObject<&'static str> {
     let s = style(platform.name()).bold();
     match platform {
+        Platform::YouTube => s.red(),
         Platform::X => s.white(),
         Platform::TikTok => s.magenta(),
         Platform::Instagram => s.yellow(),
@@ -156,6 +157,17 @@ fn message(error: &Error) -> String {
     match error {
         Error::Extract { message, .. } | Error::Cookies(message) => capitalize(message),
         Error::Unsupported(_) => "Not a supported site (run `rjs --help` for the list)".into(),
+        Error::Network(error)
+            if error.status().is_some_and(|status| status.as_u16() == 403)
+                && error
+                    .url()
+                    .and_then(|url| url.host_str())
+                    .is_some_and(|host| {
+                        host == "googlevideo.com" || host.ends_with(".googlevideo.com")
+                    }) =>
+        {
+            "YouTube blocked the selected quality (403). Quality was kept; use --choose to pick another stream or try again later.".into()
+        }
         other => capitalize(&other.to_string()),
     }
 }
@@ -221,7 +233,7 @@ pub fn media_info(media: &Media, label: Option<&str>) {
         Some(Selection::Merge { video, audio }) => vec![&video.id, &audio.id],
         None => vec![],
     };
-    let rows: Vec<[String; 6]> = media
+    let rows: Vec<[String; 7]> = media
         .formats
         .iter()
         .map(|f| {
@@ -238,6 +250,7 @@ pub fn media_info(media: &Media, label: Option<&str>) {
                     (false, false) => "image",
                 }
                 .into(),
+                f.audio_language.clone().unwrap_or_else(|| "–".into()),
             ]
         })
         .collect();
@@ -249,6 +262,7 @@ pub fn media_info(media: &Media, label: Option<&str>) {
         "BITRATE",
         "CODEC",
         "CONTENT",
+        "LANGUAGE",
     ];
     // Leave out columns the site gave no information for.
     let shown: Vec<usize> = (0..head.len())
@@ -260,7 +274,7 @@ pub fn media_info(media: &Media, label: Option<&str>) {
             *w = (*w).max(console::measure_text_width(cell));
         }
     }
-    let render = |cells: &[String; 6], style: &Style| {
+    let render = |cells: &[String; 7], style: &Style| {
         shown
             .iter()
             .map(|&col| {
@@ -295,29 +309,42 @@ pub fn hint(text: &str) {
 }
 
 /// Progress bar for one file; stays invisible until the download actually starts.
-pub struct Bar(ProgressBar);
+pub struct Bar(ProgressBar, std::sync::Mutex<Option<Format>>);
 
 impl Bar {
     pub fn new(label: &str) -> Self {
         let bar = ProgressBar::hidden();
         bar.set_prefix(label.to_owned());
-        Self(bar)
+        Self(bar, std::sync::Mutex::new(None))
     }
 
     pub fn clear(&self) {
+        self.0.disable_steady_tick();
         self.0.finish_and_clear();
     }
-}
 
-impl Progress for Bar {
-    fn start(&self, part: &str, total: Option<u64>, already: u64) {
+    pub fn format(&self) -> Option<Format> {
+        self.1.lock().expect("progress format lock").clone()
+    }
+
+    fn start_with_target(
+        &self,
+        part: &str,
+        total: Option<u64>,
+        already: u64,
+        target: ProgressDrawTarget,
+    ) {
         let bar = &self.0;
-        bar.set_draw_target(ProgressDrawTarget::stderr());
+        // Clear the old terminal line before disconnecting its draw target.
+        // Configure the replacement while hidden, so reset cannot briefly draw
+        // the previous format's size, position, or speed on the new line.
+        self.clear();
+        bar.set_draw_target(ProgressDrawTarget::hidden());
         bar.reset();
         let template = match total {
             Some(total) => {
                 bar.set_length(total);
-                "  {spinner:.cyan} {prefix:<10} {bar:28.cyan/dim} {decimal_bytes:>9} / {decimal_total_bytes:<9} {decimal_bytes_per_sec:>11}  {msg}"
+                "  {spinner:.cyan} {prefix:<10} {bar:24.cyan/dim} {percent:>3}% {decimal_bytes:>9} / {decimal_total_bytes:<9} {decimal_bytes_per_sec:>11}  {msg}"
             }
             None => {
                 bar.unset_length();
@@ -330,7 +357,6 @@ impl Progress for Bar {
                 .progress_chars("━╸─")
                 .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
         );
-        bar.enable_steady_tick(Duration::from_millis(100));
         // Videos that come as separate streams download their audio second.
         bar.set_message(if part == "audio" {
             style("audio").dim().to_string()
@@ -338,6 +364,25 @@ impl Progress for Bar {
             String::new()
         });
         bar.set_position(already);
+        bar.set_draw_target(target);
+        bar.force_draw();
+        bar.enable_steady_tick(Duration::from_millis(100));
+    }
+}
+
+impl Progress for Bar {
+    fn selected(&self, format: &Format) {
+        *self.1.lock().expect("progress format lock") = Some(format.clone());
+    }
+
+    fn note(&self, message: &str) {
+        self.clear();
+        self.0.set_draw_target(ProgressDrawTarget::hidden());
+        super::ui::note(message);
+    }
+
+    fn start(&self, part: &str, total: Option<u64>, already: u64) {
+        self.start_with_target(part, total, already, ProgressDrawTarget::stderr());
     }
 
     fn advance(&self, bytes: u64) {
@@ -427,6 +472,81 @@ fn capitalize(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct TerminalState {
+        frames: Vec<String>,
+        visible: String,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct RecordingTerminal(Arc<Mutex<TerminalState>>);
+
+    impl indicatif::TermLike for RecordingTerminal {
+        fn width(&self) -> u16 {
+            160
+        }
+        fn move_cursor_up(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_down(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_right(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_left(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&self, s: &str) -> io::Result<()> {
+            self.write_str(s)
+        }
+        fn write_str(&self, s: &str) -> io::Result<()> {
+            if !s.trim().is_empty() {
+                let mut state = self.0.lock().unwrap();
+                state.visible = s.to_owned();
+                state.frames.push(s.to_owned());
+            }
+            Ok(())
+        }
+        fn clear_line(&self) -> io::Result<()> {
+            self.0.lock().unwrap().visible.clear();
+            Ok(())
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fallback_clears_old_frame_and_renders_new_size_and_percentage() {
+        let terminal = RecordingTerminal::default();
+        let target = || ProgressDrawTarget::term_like(Box::new(terminal.clone()));
+        let bar = Bar::new("video");
+        bar.start_with_target("video", Some(41_777_368), 0, target());
+        bar.advance(49_152);
+        bar.0.force_draw();
+        assert!(terminal.0.lock().unwrap().visible.contains("41.78 MB"));
+        bar.note("Trying the available 360p stream.");
+        assert!(terminal.0.lock().unwrap().visible.is_empty());
+        let start = terminal.0.lock().unwrap().frames.len();
+        bar.start_with_target("video", Some(7_128_005), 0, target());
+        bar.advance(3_564_002);
+        bar.0.force_draw();
+        let state = terminal.0.lock().unwrap();
+        assert!(
+            state.frames[start..]
+                .iter()
+                .all(|frame| !frame.contains("41.78 MB"))
+        );
+        assert!(state.visible.contains("7.13 MB"));
+        assert!(state.visible.contains("50%"));
+        drop(state);
+        bar.clear();
+        assert!(terminal.0.lock().unwrap().visible.is_empty());
+    }
 
     #[test]
     fn formats_numbers() {

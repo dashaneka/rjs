@@ -176,7 +176,7 @@ async fn fetch_bytes(
         .await;
         match result {
             Ok(data) => return Ok(data),
-            Err(e) if failures >= RETRIES => return Err(e),
+            Err(e) if super::permanent_http_error(&e) || failures >= RETRIES => return Err(e),
             Err(_) => {
                 failures += 1;
                 tokio::time::sleep(Duration::from_millis(500 * u64::from(failures))).await;
@@ -189,6 +189,17 @@ async fn fetch_bytes(
 fn variants(text: &str, base: &Url) -> Vec<Format> {
     let mut formats = Vec::new();
     let mut ids = HashSet::new();
+    // An AUDIO group with a URI is a separate stream, even when the variant's
+    // CODECS attribute lists both video and audio codecs.
+    let audio_groups: HashSet<String> = text
+        .lines()
+        .filter_map(|line| {
+            let attrs = attributes(line.trim().strip_prefix("#EXT-X-MEDIA:")?);
+            (attrs.get("TYPE").map(String::as_str) == Some("AUDIO") && attrs.contains_key("URI"))
+                .then(|| attrs.get("GROUP-ID").cloned())
+                .flatten()
+        })
+        .collect();
     let mut lines = text.lines().map(str::trim);
     while let Some(line) = lines.next() {
         let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") else {
@@ -222,6 +233,41 @@ fn variants(text: &str, base: &Url) -> Vec<Format> {
             height,
             bitrate,
             codec: attrs.get("CODECS").cloned(),
+            has_audio: !attrs
+                .get("AUDIO")
+                .is_some_and(|group| audio_groups.contains(group)),
+            ..Format::hls(id, url.as_str())
+        });
+    }
+    for line in text.lines() {
+        let Some(raw) = line.trim().strip_prefix("#EXT-X-MEDIA:") else {
+            continue;
+        };
+        let attrs = attributes(raw);
+        if attrs.get("TYPE").map(String::as_str) != Some("AUDIO") {
+            continue;
+        }
+        let Some(url) = attrs.get("URI").and_then(|uri| base.join(uri).ok()) else {
+            continue;
+        };
+        let group = attrs.get("GROUP-ID").map(String::as_str).unwrap_or("audio");
+        let lang = attrs
+            .get("LANGUAGE")
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        let id = format!("hls-audio-{group}-{lang}");
+        if !ids.insert(id.clone()) {
+            continue;
+        }
+        formats.push(Format {
+            has_video: false,
+            has_audio: true,
+            ext: "m4a".into(),
+            audio_language: attrs.get("LANGUAGE").cloned(),
+            audio_default: attrs.get("DEFAULT").is_some_and(|v| v == "YES")
+                || attrs
+                    .get("NAME")
+                    .is_some_and(|v| v.ends_with(" - original")),
             ..Format::hls(id, url.as_str())
         });
     }
@@ -392,6 +438,22 @@ mod tests {
             (Some(1920), Some(1080))
         );
         assert!(variants("#EXTM3U\n#EXTINF:4,\na.ts\n", &base()).is_empty());
+    }
+
+    #[test]
+    fn external_audio_groups_are_separate_streams_not_silent_muxed_videos() {
+        let manifest = "#EXTM3U\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"english.m3u8\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"sound\",LANGUAGE=\"fr\",DEFAULT=NO,URI=\"french.m3u8\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS=\"avc1,mp4a\",AUDIO=\"sound\"\n\
+            video.m3u8\n";
+        let formats = variants(manifest, &base());
+        assert_eq!(formats.len(), 3);
+        assert!(formats[0].has_video && !formats[0].has_audio);
+        assert!(!formats[1].has_video && formats[1].has_audio);
+        assert_eq!(formats[1].audio_language.as_deref(), Some("en"));
+        assert!(formats[1].audio_default && !formats[2].audio_default);
+        assert_eq!(formats[2].url, "https://cdn.example/v/french.m3u8");
     }
 
     #[test]

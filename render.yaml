@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: rjs-bot
+    runtime: docker
+    plan: free
+    dockerfilePath: ./rjs-bot/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: TELEGRAM_ALLOWED_USERS
+        sync: false

@@ -1,0 +1,7 @@
+.git
+target
+**/.env
+**/.env.*
+**/cookies*.txt
+**/*.sqlite*
+**/*.part*

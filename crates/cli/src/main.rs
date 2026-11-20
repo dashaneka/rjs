@@ -1,5 +1,6 @@
 mod ui;
 
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use rjs_core::{Client, DownloadOptions, Media, Result, Selection};
 
-/// Download videos and pictures from TikTok, Instagram, Facebook, X and Pinterest.
+/// Download videos and pictures from YouTube, TikTok, Instagram, Facebook, X and Pinterest.
 ///
 /// Also downloads videos from Pornhub, YouPorn, RedTube, Eporner, XVideos,
 /// XNXX, xHamster and SpankBang.
@@ -29,9 +30,17 @@ struct Args {
     #[arg(short, long)]
     info: bool,
 
-    /// Format to download: an ID shown by --info (e.g. play, hd) or a quality (e.g. 720).
+    /// Quality, format ID, audio, video, or VIDEO_ID+AUDIO_ID (default: best).
     #[arg(short, long)]
     format: Option<String>,
+
+    /// Show formats and ask which video/audio to download (Enter picks best).
+    #[arg(long, conflicts_with_all = ["format", "audio", "info"])]
+    choose: bool,
+
+    /// Download the best separate audio stream only.
+    #[arg(long, conflicts_with = "format")]
+    audio: bool,
 
     /// Download only the profile picture (TikTok or Pinterest links).
     #[arg(short, long)]
@@ -77,7 +86,11 @@ async fn main() -> ExitCode {
     let mut session = Session {
         options: DownloadOptions {
             connections: args.connections.into(),
-            format: args.format.clone(),
+            format: if args.audio {
+                Some("audio".into())
+            } else {
+                args.format.clone()
+            },
             skip_existing: !args.force,
         },
         totals: ui::Totals {
@@ -206,9 +219,25 @@ impl Session {
 
     /// Downloads one item and prints how it went; failures don't stop the remaining items.
     async fn save(&mut self, media: &Media, label: &str, dir: &Path) {
-        let format = match media.select(self.options.format.as_deref()) {
+        let mut options = self.options.clone();
+        if self.args.choose && media.kind == rjs_core::MediaKind::Video {
+            match choose_format(media) {
+                Ok(choice) => options.format = choice,
+                Err(error) => {
+                    ui::item_failed(label, &error);
+                    self.totals.failed += 1;
+                    return;
+                }
+            }
+        }
+        let format = match media.select(options.format.as_deref()) {
             Ok(Selection::Single(f)) | Ok(Selection::Merge { video: f, .. }) => Some(f.clone()),
             Err(_) => None,
+        };
+        let label = if format.as_ref().is_some_and(|f| f.has_audio && !f.has_video) {
+            "audio"
+        } else {
+            label
         };
         if let Err(e) = create_dir(dir) {
             ui::item_failed(label, &e);
@@ -217,7 +246,7 @@ impl Session {
         }
 
         let bar = ui::Bar::new(label);
-        let result = rjs_core::download_media(&self.client, media, dir, &self.options, &bar).await;
+        let result = rjs_core::download_media(&self.client, media, dir, &options, &bar).await;
         bar.clear();
         match result {
             Ok(saved) if saved.skipped => {
@@ -226,7 +255,8 @@ impl Session {
             }
             Ok(saved) => {
                 let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
-                ui::saved(label, format.as_ref(), bytes, &saved.path);
+                let actual_format = bar.format().or(format);
+                ui::saved(label, actual_format.as_ref(), bytes, &saved.path);
                 self.totals.saved += 1;
                 self.totals.bytes += bytes;
             }
@@ -254,4 +284,54 @@ fn load_cookies(client: &Client, args: &Args) -> Result<()> {
 
 fn create_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(rjs_core::Error::Io)
+}
+
+/// A prompt is optional; normal downloads never wait for input.
+fn choose_format(media: &Media) -> Result<Option<String>> {
+    if !std::io::stdin().is_terminal() {
+        return Err(rjs_core::Error::Stream(
+            "--choose needs a terminal; use --info and -f instead".into(),
+        ));
+    }
+    ui::media_info(media, None);
+    ui::note("Pick a quality or ID. audio = sound only, video = silent video.");
+    ui::note("To pick both streams: VIDEO_ID+AUDIO_ID. To keep video only: VIDEO_ID+none.");
+    loop {
+        print!("  Your choice [best]: ");
+        std::io::stdout().flush()?;
+        let mut input = String::new();
+        if std::io::stdin().read_line(&mut input)? == 0 {
+            return Err(rjs_core::Error::Stream("No choice received".into()));
+        }
+        let input = input.trim();
+        let choice = if input.is_empty() { None } else { Some(input) };
+        match media.select(choice) {
+            Ok(_) => return Ok(choice.map(str::to_owned)),
+            Err(_) => ui::note("That choice isn't available. Pick one from the table."),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choice_is_optional_and_audio_can_be_requested() {
+        let default = Args::try_parse_from(["rjs", "link"]).unwrap();
+        assert!(!default.choose && !default.audio && default.format.is_none());
+        assert!(
+            Args::try_parse_from(["rjs", "--choose", "link"])
+                .unwrap()
+                .choose
+        );
+        assert!(
+            Args::try_parse_from(["rjs", "--audio", "link"])
+                .unwrap()
+                .audio
+        );
+        assert!(Args::try_parse_from(["rjs", "--choose", "--audio", "link"]).is_err());
+        assert!(Args::try_parse_from(["rjs", "--choose", "-f", "137", "link"]).is_err());
+        assert!(Args::try_parse_from(["rjs", "--choose", "--info", "link"]).is_err());
+    }
 }

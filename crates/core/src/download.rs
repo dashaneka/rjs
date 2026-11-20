@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -47,6 +48,9 @@ pub trait Progress: Send + Sync {
     /// A new file starts; `already` bytes were kept from an earlier, interrupted run.
     fn start(&self, _label: &str, _total: Option<u64>, _already: u64) {}
     fn advance(&self, _bytes: u64) {}
+    /// The format actually being attempted, before its download starts.
+    fn selected(&self, _format: &Format) {}
+    fn note(&self, _message: &str) {}
 }
 
 pub struct NoProgress;
@@ -61,6 +65,9 @@ pub async fn download_media(
     progress: &dyn Progress,
 ) -> Result<Saved> {
     let selection = media.select(options.format.as_deref())?;
+    progress.selected(match selection {
+        Selection::Single(format) | Selection::Merge { video: format, .. } => format,
+    });
     let dest = dir.join(media.file_name(match selection {
         Selection::Single(format) => &format.ext,
         Selection::Merge { .. } => "mp4",
@@ -79,7 +86,11 @@ pub async fn download_media(
 
     let path = match selection {
         Selection::Single(format) => {
-            let label = media.kind.name();
+            let label = if format.has_audio && !format.has_video {
+                "audio"
+            } else {
+                media.kind.name()
+            };
             download_file(client, format, &dest, label, options, progress).await?
         }
         Selection::Merge { video, audio } => {
@@ -133,18 +144,11 @@ async fn download_file(
     match total {
         Some(total) => {
             download_pieces(
-                client,
-                &format.url,
-                &headers,
-                dest,
-                total,
-                label,
-                options,
-                progress,
+                client, format, &headers, dest, total, label, options, progress,
             )
             .await?;
         }
-        None => download_whole(client, &format.url, &headers, dest, label, progress).await?,
+        None => download_whole(client, format, &headers, dest, label, progress).await?,
     }
     Ok(dest.to_path_buf())
 }
@@ -154,7 +158,7 @@ async fn download_file(
 #[allow(clippy::too_many_arguments)]
 async fn download_pieces(
     client: &Client,
-    url: &str,
+    format: &Format,
     headers: &HeaderMap,
     dest: &Path,
     total: u64,
@@ -162,13 +166,18 @@ async fn download_pieces(
     options: &DownloadOptions,
     progress: &dyn Progress,
 ) -> Result<()> {
+    let prefix = resume_prefix(format, total);
     let count = (total / MIN_PIECE).clamp(1, options.connections.max(1) as u64);
     let piece = total.div_ceil(count);
     let pieces: Vec<(PathBuf, u64, u64)> = (0..count)
         .map(|i| {
             let start = i * piece;
             let end = (start + piece).min(total) - 1;
-            (part_path(dest, &format!("part{i}of{count}")), start, end)
+            (
+                part_path(dest, &format!("{prefix}-part{i}of{count}")),
+                start,
+                end,
+            )
         })
         .collect();
 
@@ -178,11 +187,9 @@ async fn download_pieces(
     }
     progress.start(label, Some(total), already);
 
-    try_join_all(
-        pieces.iter().map(|(path, start, end)| {
-            fetch_range(client, url, headers, path, *start, *end, progress)
-        }),
-    )
+    try_join_all(pieces.iter().map(|(path, start, end)| {
+        fetch_range(client, &format.url, headers, path, *start, *end, progress)
+    }))
     .await?;
 
     let (first, _, _) = &pieces[0];
@@ -196,6 +203,21 @@ async fn download_pieces(
     out.flush().await?;
     fs::rename(&joined, dest).await?;
     Ok(())
+}
+
+/// Signed URLs can expire without changing the underlying format.
+fn resume_prefix(format: &Format, total: u64) -> String {
+    let mut identity = std::collections::hash_map::DefaultHasher::new();
+    (
+        &format.id,
+        &format.ext,
+        format.width,
+        format.height,
+        &format.codec,
+        total,
+    )
+        .hash(&mut identity);
+    format!("stream-{:016x}", identity.finish())
 }
 
 /// Downloads bytes `start..=end` into `path`, resuming after network errors.
@@ -225,6 +247,11 @@ async fn fetch_range(
         }
 
         let result = stream_range(client, url, headers, path, start + have, end, progress).await;
+        // A refused or missing signed stream won't improve by repeating the
+        // identical request. Keep retries for timeouts, rate limits and 5xx.
+        if result.as_ref().is_err_and(permanent_http_error) {
+            return result;
+        }
         if file_len(path).await > have {
             failures = 0;
             continue;
@@ -284,20 +311,21 @@ async fn stream_range(
 /// For servers that don't support byte ranges: one connection, no resume.
 async fn download_whole(
     client: &Client,
-    url: &str,
+    format: &Format,
     headers: &HeaderMap,
     dest: &Path,
     label: &str,
     progress: &dyn Progress,
 ) -> Result<()> {
     let mut resp = client
-        .http_for(url)
-        .get(url)
+        .http_for(&format.url)
+        .get(&format.url)
         .headers(headers.clone())
         .send()
         .await?
         .error_for_status()?;
-    progress.start(label, resp.content_length(), 0);
+    // Some CDNs omit Content-Length even though the extractor knows the size.
+    progress.start(label, resp.content_length().or(format.size), 0);
 
     let part = part_path(dest, "part");
     let mut out = BufWriter::with_capacity(256 * 1024, File::create(&part).await?);
@@ -308,6 +336,12 @@ async fn download_whole(
     out.flush().await?;
     fs::rename(&part, dest).await?;
     Ok(())
+}
+
+fn permanent_http_error(error: &Error) -> bool {
+    matches!(error, Error::Network(error) if error.status().is_some_and(|status| {
+        status.is_client_error() && !matches!(status.as_u16(), 408 | 429)
+    }))
 }
 
 async fn merge(video: &Path, audio: &Path, dest: &Path) -> Result<()> {
@@ -380,6 +414,210 @@ async fn file_len(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    async fn serve_once(response: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/video", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buffer).await.unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn forbidden_range_stops_without_retry_delay() {
+        let (url, server) =
+            serve_once("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        let result = tokio::time::timeout(
+            Duration::from_millis(400),
+            fetch_range(
+                &Client::new().unwrap(),
+                &url,
+                &HeaderMap::new(),
+                Path::new("/unused-for-403-test"),
+                0,
+                9,
+                &NoProgress,
+            ),
+        )
+        .await
+        .expect("a permanent 403 must return before the first retry delay");
+        assert!(
+            matches!(result, Err(Error::Network(error)) if error.status() == Some(StatusCode::FORBIDDEN))
+        );
+        server.await.unwrap();
+    }
+
+    #[derive(Default)]
+    struct RecordedProgress {
+        totals: Mutex<Vec<Option<u64>>>,
+        bytes: AtomicU64,
+        formats: Mutex<Vec<String>>,
+        notes: Mutex<Vec<String>>,
+    }
+
+    impl Progress for RecordedProgress {
+        fn start(&self, _: &str, total: Option<u64>, _: u64) {
+            self.totals.lock().unwrap().push(total);
+        }
+        fn advance(&self, bytes: u64) {
+            self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        fn selected(&self, format: &Format) {
+            self.formats.lock().unwrap().push(format.id.clone());
+        }
+        fn note(&self, message: &str) {
+            self.notes.lock().unwrap().push(message.to_owned());
+        }
+    }
+
+    fn youtube_fixture(base: &str) -> Media {
+        let mut high = Format::mp4("137", format!("{base}/blocked"));
+        high.width = Some(1920);
+        high.height = Some(1080);
+        let mut low = Format::mp4("18", format!("{base}/combined"));
+        low.width = Some(640);
+        low.height = Some(360);
+        Media {
+            platform: crate::Platform::YouTube,
+            kind: crate::MediaKind::Video,
+            id: "test-video1".into(),
+            title: None,
+            author: None,
+            thumbnail: None,
+            duration: None,
+            formats: vec![high, low],
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_formats_resumes_only_the_chosen_stream() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chosen = Format::mp4(
+            "new",
+            format!("http://{}/video", listener.local_addr().unwrap()),
+        );
+        let old = Format::mp4("old", chosen.url.clone());
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let response = if step == 0 {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/11\r\nConnection: close\r\n\r\nh"
+                } else {
+                    assert!(
+                        String::from_utf8(request)
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains("range: bytes=3-10")
+                    );
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 8\r\nContent-Range: bytes 3-10/11\r\nConnection: close\r\n\r\nlo world"
+                };
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "rjs-choice-resume-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).await.unwrap();
+        let dest = dir.join("video.mp4");
+        let old_part = part_path(&dest, &format!("{}-part0of1", resume_prefix(&old, 11)));
+        let chosen_part = part_path(&dest, &format!("{}-part0of1", resume_prefix(&chosen, 11)));
+        fs::write(&old_part, b"wrong bytes").await.unwrap();
+        fs::write(&chosen_part, b"hel").await.unwrap();
+        download_file(
+            &Client::new().unwrap(),
+            &chosen,
+            &dest,
+            "video",
+            &DownloadOptions::default(),
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(dest).await.unwrap(), b"hello world");
+        assert_eq!(fs::read(old_part).await.unwrap(), b"wrong bytes");
+        server.await.unwrap();
+        fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn highest_quality_is_never_replaced() {
+        let (url, server) =
+            serve_once("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        let base = url.trim_end_matches("/video");
+        let media = youtube_fixture(base);
+        let progress = RecordedProgress::default();
+        let options = DownloadOptions::default();
+        let result = download_media(
+            &Client::new().unwrap(),
+            &media,
+            Path::new("/unused-for-403-test"),
+            &options,
+            &progress,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(Error::Network(error)) if error.status() == Some(StatusCode::FORBIDDEN))
+        );
+        assert!(progress.notes.lock().unwrap().is_empty());
+        assert_eq!(*progress.formats.lock().unwrap(), ["137"]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_response_keeps_known_size_and_reports_received_bytes() {
+        let (url, server) = serve_once("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\nhello world\r\n0\r\n\r\n").await;
+        let mut format = Format::mp4("test", url);
+        format.size = Some(11);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rjs-progress-{unique}.mp4"));
+        let progress = RecordedProgress::default();
+        download_whole(
+            &Client::new().unwrap(),
+            &format,
+            &HeaderMap::new(),
+            &path,
+            "video",
+            &progress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*progress.totals.lock().unwrap(), [Some(11)]);
+        assert_eq!(progress.bytes.load(Ordering::Relaxed), 11);
+        assert_eq!(fs::read(&path).await.unwrap(), b"hello world");
+        fs::remove_file(path).await.unwrap();
+        server.await.unwrap();
+    }
 
     #[test]
     fn reads_total_size() {

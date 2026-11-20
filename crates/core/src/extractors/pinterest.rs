@@ -465,30 +465,126 @@ async fn image_item(
     images: &Value,
 ) -> Option<(MediaKind, Vec<Format>, Option<f64>)> {
     let images = images.as_object()?;
+    let mut entries: Vec<&Value> = images.values().collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(dimension(entry, "/width").unwrap_or(0)));
     let original = ["orig", "originals"].iter().find_map(|k| images.get(*k));
-    let entry = original.or_else(|| images.values().max_by_key(|v| dimension(v, "/width")))?;
-    let mut url = text(entry, "/url")?;
-    let (mut width, mut height) = (dimension(entry, "/width"), dimension(entry, "/height"));
-
-    // Without an original listed, the full-size file usually still sits under /originals/.
+    let best = original.or_else(|| entries.first().copied())?;
+    let best_url = text(best, "/url")?;
+    let mut candidates = Vec::new();
     if original.is_none()
-        && let Some(full) = originals_url(&url)
-        && client
-            .http
-            .head(&full)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
+        && let Some(full) = originals_url(&best_url)
     {
-        url = full;
-        (width, height) = (None, None);
+        candidates.push((full, None, None));
     }
+    if let Some(original) = original
+        && let Some(url) = text(original, "/url")
+    {
+        candidates.push((
+            url,
+            dimension(original, "/width"),
+            dimension(original, "/height"),
+        ));
+    }
+    // Pinterest can label the original with a preview's JPEG extension even
+    // when the uploaded file is HEIC or PNG. Check original formats first.
+    let original_url = originals_url(&best_url).unwrap_or_else(|| best_url.clone());
+    for url in alternate_original_urls(&original_url) {
+        candidates.push((
+            url,
+            original.and_then(|image| dimension(image, "/width")),
+            original.and_then(|image| dimension(image, "/height")),
+        ));
+    }
+    // Some original objects are inaccessible even though Pinterest still serves
+    // resized copies. Try its largest common image size before smaller previews.
+    if let Some(large) = large_image_url(&best_url) {
+        candidates.push((large, None, None));
+    }
+    for entry in entries {
+        if let Some(url) = text(entry, "/url") {
+            candidates.push((url, dimension(entry, "/width"), dimension(entry, "/height")));
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut selected = None;
+    for candidate in candidates {
+        if seen.insert(candidate.0.clone()) && image_available(client, &candidate.0).await {
+            selected = Some(candidate);
+            break;
+        }
+    }
+    let (url, width, height) = selected?;
     let format = Format {
         width,
         height,
         ..Format::image("orig", url)
     };
     Some((MediaKind::Image, vec![format], None))
+}
+
+/// Match the downloader's range probe; HEAD can succeed for an unusable image.
+async fn image_available(client: &Client, url: &str) -> bool {
+    client
+        .http
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+}
+
+fn alternate_original_urls(url: &str) -> Vec<String> {
+    let Some(mut parsed) = Url::parse(url).ok() else {
+        return Vec::new();
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    if host != "pinimg.com" && !host.ends_with(".pinimg.com") {
+        return Vec::new();
+    }
+    if !parsed.path().starts_with("/originals/") {
+        return Vec::new();
+    }
+    let Some((stem, extension)) = parsed.path().rsplit_once('.') else {
+        return Vec::new();
+    };
+    // Don't silently replace an animation with a still image.
+    if !["jpg", "jpeg", "png", "webp", "heic", "avif"]
+        .contains(&extension.to_ascii_lowercase().as_str())
+    {
+        return Vec::new();
+    }
+    let stem = stem.to_owned();
+    let extension = extension.to_ascii_lowercase();
+    ["heic", "png", "jpg", "jpeg", "webp", "avif"]
+        .into_iter()
+        .filter(|other| *other != extension)
+        .map(|other| {
+            parsed.set_path(&format!("{stem}.{other}"));
+            parsed.to_string()
+        })
+        .collect()
+}
+
+fn large_image_url(url: &str) -> Option<String> {
+    let mut parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    if host != "pinimg.com" && !host.ends_with(".pinimg.com") {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    if segments.next()? != "originals" {
+        return None;
+    }
+    let rest = segments.collect::<Vec<_>>().join("/");
+    // Resized animated GIFs may be still images; preserve the original GIF.
+    if !parsed.path().to_ascii_lowercase().ends_with(".jpg")
+        && !parsed.path().to_ascii_lowercase().ends_with(".jpeg")
+        && !parsed.path().to_ascii_lowercase().ends_with(".png")
+    {
+        return None;
+    }
+    parsed.set_path(&format!("/1200x/{rest}"));
+    Some(parsed.into())
 }
 
 /// `https://i.pinimg.com/736x/ab/…` becomes `https://i.pinimg.com/originals/ab/…`.
@@ -570,6 +666,137 @@ mod tests {
             originals_url("https://i.pinimg.com/originals/60/abc.jpg"),
             None
         );
+    }
+
+    #[test]
+    fn checks_original_formats_without_changing_hosts_or_animations() {
+        let alternatives =
+            alternate_original_urls("https://i.pinimg.com/originals/a/b/image.jpg?x=1");
+        assert_eq!(
+            alternatives[0],
+            "https://i.pinimg.com/originals/a/b/image.heic?x=1"
+        );
+        assert!(
+            alternatives.contains(&"https://i.pinimg.com/originals/a/b/image.png?x=1".to_owned())
+        );
+        assert_eq!(alternatives.len(), 5);
+        assert!(alternate_original_urls("https://example.com/originals/a.jpg").is_empty());
+        assert!(alternate_original_urls("https://i.pinimg.com/736x/a.jpg").is_empty());
+        assert!(alternate_original_urls("https://i.pinimg.com/originals/a.gif").is_empty());
+        assert_eq!(Format::image("orig", &alternatives[0]).ext, "heic");
+    }
+
+    #[tokio::test]
+    async fn recovers_heic_original_before_resized_image() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 2048];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buffer[..n]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let path = request.split_whitespace().nth(1).unwrap().to_owned();
+                let status = if path.ends_with(".heic") {
+                    "206 Partial Content"
+                } else {
+                    "403 Forbidden"
+                };
+                paths.push(path);
+                let response =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            paths
+        });
+        let mut client = Client::new().unwrap();
+        client.http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("i.pinimg.com", addr)
+            .build()
+            .unwrap();
+        let base = format!("http://i.pinimg.com:{}", addr.port());
+        let images = json!({
+            "orig": {"url": format!("{base}/originals/image.jpg"), "width": 3060, "height": 1880},
+            "736x": {"url": format!("{base}/736x/image.jpg"), "width": 736, "height": 452}
+        });
+        let (_, formats, _) = image_item(&client, &images).await.unwrap();
+        assert_eq!(formats[0].url, format!("{base}/originals/image.heic"));
+        assert_eq!(formats[0].ext, "heic");
+        assert_eq!(
+            (formats[0].width, formats[0].height),
+            (Some(3060), Some(1880))
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            ["/originals/image.jpg", "/originals/image.heic"]
+        );
+    }
+
+    #[test]
+    fn builds_large_fallback_only_for_pinterest_still_images() {
+        assert_eq!(
+            large_image_url("https://i.pinimg.com/originals/a/b/c.jpg").as_deref(),
+            Some("https://i.pinimg.com/1200x/a/b/c.jpg")
+        );
+        assert_eq!(
+            large_image_url("https://i.pinimg.com/originals/a.gif"),
+            None
+        );
+        assert_eq!(large_image_url("https://example.com/originals/a.jpg"), None);
+        assert_eq!(large_image_url("https://i.pinimg.com/736x/a.jpg"), None);
+    }
+
+    #[tokio::test]
+    async fn falls_back_when_original_is_forbidden() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 2048];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let blocked = request.starts_with("GET /original.jpg ");
+                assert!(request.to_ascii_lowercase().contains("range: bytes=0-0"));
+                requests.push(request);
+                let response = if blocked {
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/10\r\nConnection: close\r\n\r\nx"
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let images = json!({
+            "orig": {"url": format!("{base}/original.jpg"), "width": 2000, "height": 3000},
+            "736x": {"url": format!("{base}/large.jpg"), "width": 736, "height": 1104},
+            "474x": {"url": format!("{base}/small.jpg"), "width": 474, "height": 711}
+        });
+        let client = Client::new().unwrap();
+        let (_, formats, _) = image_item(&client, &images).await.unwrap();
+        assert_eq!(formats[0].url, format!("{base}/large.jpg"));
+        assert_eq!(
+            (formats[0].width, formats[0].height),
+            (Some(736), Some(1104))
+        );
+        let requests = server.await.unwrap();
+        assert!(requests[1].starts_with("GET /large.jpg "));
     }
 
     #[test]

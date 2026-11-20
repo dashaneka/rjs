@@ -8,6 +8,7 @@ use crate::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
+    YouTube,
     X,
     TikTok,
     Instagram,
@@ -24,7 +25,11 @@ pub enum Platform {
 }
 
 /// Domains of each site, including mirrors that serve the same pages.
-const DOMAINS: [(Platform, &[&str]); 13] = [
+const DOMAINS: [(Platform, &[&str]); 14] = [
+    (
+        Platform::YouTube,
+        &["youtube.com", "youtu.be", "youtube-nocookie.com"],
+    ),
     (Platform::X, &["x.com", "twitter.com"]),
     (Platform::TikTok, &["tiktok.com"]),
     (Platform::Instagram, &["instagram.com", "instagr.am"]),
@@ -86,6 +91,7 @@ const DOMAINS: [(Platform, &[&str]); 13] = [
 impl Platform {
     pub fn name(self) -> &'static str {
         match self {
+            Self::YouTube => "YouTube",
             Self::X => "X",
             Self::TikTok => "TikTok",
             Self::Instagram => "Instagram",
@@ -179,6 +185,14 @@ mod tests {
             Some(Platform::Xnxx)
         );
         assert_eq!(detect("https://notx.com/a/status/1"), None);
-        assert_eq!(detect("https://youtube.com/watch?v=1"), None);
+        assert_eq!(
+            detect("https://youtube.com/watch?v=1"),
+            Some(Platform::YouTube)
+        );
+        assert_eq!(
+            detect("https://youtu.be/jNQXAC9IVRw"),
+            Some(Platform::YouTube)
+        );
+        assert_eq!(detect("https://notyoutube.com/watch?v=1"), None);
     }
 }
