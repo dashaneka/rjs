@@ -47,7 +47,17 @@ pub struct Saved {
 pub trait Progress: Send + Sync {
     /// A new file starts; `already` bytes were kept from an earlier, interrupted run.
     fn start(&self, _label: &str, _total: Option<u64>, _already: u64) {}
+    /// A segmented (HLS) download starts with a known number of pieces.
+    fn start_segments(&self, label: &str, _total_segments: u64) {
+        self.start(label, None, 0);
+    }
     fn advance(&self, _bytes: u64) {}
+    /// One HLS segment of `bytes` finished downloading.
+    fn advance_segment(&self, bytes: u64) {
+        self.advance(bytes);
+    }
+    /// A non-download step (reading a playlist, merging streams, remuxing).
+    fn phase(&self, _message: &str) {}
     /// The format actually being attempted, before its download starts.
     fn selected(&self, _format: &Format) {}
     fn note(&self, _message: &str) {}
@@ -111,6 +121,7 @@ pub async fn download_media(
                         return Err(e);
                     }
                 };
+            progress.phase("stitching video & soundtrack…");
             let merged = merge(&video_path, &audio_path, &dest).await;
             let _ = fs::remove_file(&video_path).await;
             let _ = fs::remove_file(&audio_path).await;

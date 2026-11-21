@@ -1,7 +1,10 @@
 //! Everything the tool prints.
 
+use std::fmt::Write as _;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use console::{Style, StyledObject, Term, style, truncate_str};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -518,22 +521,56 @@ pub fn hint(text: &str) {
 }
 
 /// Progress bar for one file; stays invisible until the download actually starts.
-pub struct Bar(ProgressBar, std::sync::Mutex<Option<Format>>);
+pub struct Bar {
+    bar: ProgressBar,
+    format: Mutex<Option<Format>>,
+    segmented: AtomicBool,
+    segment_bytes: Arc<AtomicU64>,
+    started: Arc<Mutex<Instant>>,
+}
 
 impl Bar {
     pub fn new(label: &str) -> Self {
         let bar = ProgressBar::hidden();
         bar.set_prefix(label.to_owned());
-        Self(bar, std::sync::Mutex::new(None))
+        Self {
+            bar,
+            format: Mutex::new(None),
+            segmented: AtomicBool::new(false),
+            segment_bytes: Arc::new(AtomicU64::new(0)),
+            started: Arc::new(Mutex::new(Instant::now())),
+        }
     }
 
     pub fn clear(&self) {
-        self.0.disable_steady_tick();
-        self.0.finish_and_clear();
+        self.bar.disable_steady_tick();
+        self.bar.finish_and_clear();
     }
 
     pub fn format(&self) -> Option<Format> {
-        self.1.lock().expect("progress format lock").clone()
+        self.format.lock().expect("progress format lock").clone()
+    }
+
+    fn part_tag(&self, part: &str) -> String {
+        // Videos that come as separate streams download their audio second.
+        if part == "audio" && self.bar.prefix() != "audio" {
+            style("soundtrack").dim().to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    fn reset_hidden(&self) {
+        // Clear the old terminal line before disconnecting its draw target.
+        // Configure the replacement while hidden, so reset cannot briefly draw
+        // the previous format's size, position, or speed on the new line.
+        self.clear();
+        self.bar.set_draw_target(ProgressDrawTarget::hidden());
+        self.bar.reset();
+    }
+
+    fn bar_width() -> usize {
+        if width() < 95 { 14 } else { 20 }
     }
 
     fn start_with_target(
@@ -543,50 +580,190 @@ impl Bar {
         already: u64,
         target: ProgressDrawTarget,
     ) {
-        let bar = &self.0;
-        // Clear the old terminal line before disconnecting its draw target.
-        // Configure the replacement while hidden, so reset cannot briefly draw
-        // the previous format's size, position, or speed on the new line.
-        self.clear();
-        bar.set_draw_target(ProgressDrawTarget::hidden());
-        bar.reset();
-        let template = match total {
+        self.segmented.store(false, Ordering::Relaxed);
+        self.reset_hidden();
+        let bar = &self.bar;
+        let style = match total {
             Some(total) => {
                 bar.set_length(total);
-                "  {spinner:.cyan} {prefix:<10} {bar:24.cyan/dim} {percent:>3}% {decimal_bytes:>9} / {decimal_total_bytes:<9} {decimal_bytes_per_sec:>11}  {msg}"
+                let bw = Self::bar_width();
+                let template = format!(
+                    "  {{spinner:.cyan}} {{prefix:<10}} {{bar:{bw}.cyan/dim}} {{percent:>3}}%  {{decimal_bytes}} / {{decimal_total_bytes}}  {{left}}  {{decimal_bytes_per_sec}}  {{eta_left}}  {{msg}}"
+                );
+                ProgressStyle::with_template(&template)
+                    .expect("valid template")
+                    .with_key(
+                        "left",
+                        |state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                            let rem = state.len().unwrap_or(0).saturating_sub(state.pos());
+                            let text = if rem == 0 {
+                                "done".into()
+                            } else {
+                                format!("{} left", size(rem))
+                            };
+                            let _ = write!(w, "{}", style(text).dim());
+                        },
+                    )
+                    .with_key(
+                        "eta_left",
+                        |state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                            let _ = write!(w, "{}", format_eta(state));
+                        },
+                    )
             }
             None => {
                 bar.unset_length();
-                "  {spinner:.cyan} {prefix:<10} {decimal_bytes:>9} {decimal_bytes_per_sec:>11}  {msg}"
+                ProgressStyle::with_template(
+                    "  {spinner:.cyan} {prefix:<10} {decimal_bytes:>9}  {decimal_bytes_per_sec:>11}  {elapsed_text}  {msg}",
+                )
+                .expect("valid template")
+                .with_key(
+                    "elapsed_text",
+                    |state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                        let _ = write!(
+                            w,
+                            "{}",
+                            style(format!("elapsed {}", eta_clock(state.elapsed()))).dim()
+                        );
+                    },
+                )
             }
         };
-        bar.set_style(
-            ProgressStyle::with_template(template)
-                .expect("valid template")
-                .progress_chars("━╸─")
-                .tick_chars(TICK_CHARS),
-        );
-        // Videos that come as separate streams download their audio second.
-        bar.set_message(if part == "audio" && bar.prefix() != "audio" {
-            style("soundtrack").dim().to_string()
-        } else {
-            String::new()
-        });
+        bar.set_style(style.progress_chars("━╸─").tick_chars(TICK_CHARS));
+        bar.set_message(self.part_tag(part));
         bar.set_position(already);
+        bar.reset_eta();
         bar.set_draw_target(target);
         bar.force_draw();
         bar.enable_steady_tick(Duration::from_millis(100));
+    }
+
+    fn start_segments_with_target(
+        &self,
+        part: &str,
+        total_segments: u64,
+        target: ProgressDrawTarget,
+    ) {
+        self.segmented.store(true, Ordering::Relaxed);
+        self.segment_bytes.store(0, Ordering::Relaxed);
+        *self.started.lock().expect("progress start lock") = Instant::now();
+        self.reset_hidden();
+        let bar = &self.bar;
+        bar.set_length(total_segments);
+        let bw = Self::bar_width();
+        let template = format!(
+            "  {{spinner:.cyan}} {{prefix:<10}} {{bar:{bw}.cyan/dim}} {{percent:>3}}%  {{pos}}/{{len}}  {{seg_size}}  {{seg_speed}}  {{eta_left}}  {{msg}}"
+        );
+        let bytes_for_size = Arc::clone(&self.segment_bytes);
+        let bytes_for_speed = Arc::clone(&self.segment_bytes);
+        let started_for_speed = Arc::clone(&self.started);
+        let style = ProgressStyle::with_template(&template)
+            .expect("valid template")
+            .with_key(
+                "seg_size",
+                move |state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                    let done_bytes = bytes_for_size.load(Ordering::Relaxed);
+                    let pos = state.pos();
+                    let len = state.len().unwrap_or(0);
+                    if pos > 0 && pos < len && done_bytes > 0 {
+                        let est_left =
+                            ((done_bytes as f64 / pos as f64) * (len - pos) as f64).round() as u64;
+                        let _ = write!(
+                            w,
+                            "{} {}",
+                            size(done_bytes),
+                            style(format!("(~{} left)", size(est_left))).dim()
+                        );
+                    } else {
+                        let _ = write!(w, "{}", size(done_bytes));
+                    }
+                },
+            )
+            .with_key(
+                "seg_speed",
+                move |_state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                    let done_bytes = bytes_for_speed.load(Ordering::Relaxed);
+                    let secs = started_for_speed
+                        .lock()
+                        .expect("progress start lock")
+                        .elapsed()
+                        .as_secs_f64();
+                    if done_bytes > 0 && secs > 0.05 {
+                        let bps = (done_bytes as f64 / secs) as u64;
+                        let _ = write!(w, "{}/s", size(bps));
+                    } else {
+                        let _ = write!(w, "{}", style("–/s").dim());
+                    }
+                },
+            )
+            .with_key(
+                "eta_left",
+                |state: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                    let _ = write!(w, "{}", format_eta(state));
+                },
+            )
+            .progress_chars("━╸─")
+            .tick_chars(TICK_CHARS);
+        bar.set_style(style);
+        bar.set_message(self.part_tag(part));
+        bar.set_position(0);
+        bar.reset_eta();
+        bar.set_draw_target(target);
+        bar.force_draw();
+        bar.enable_steady_tick(Duration::from_millis(100));
+    }
+
+    fn phase_with_target(&self, message: &str, target: ProgressDrawTarget) {
+        self.segmented.store(false, Ordering::Relaxed);
+        self.reset_hidden();
+        let bar = &self.bar;
+        bar.unset_length();
+        bar.set_style(
+            ProgressStyle::with_template("  {spinner:.cyan} {prefix:<10} {msg}")
+                .expect("valid template")
+                .tick_chars(TICK_CHARS),
+        );
+        bar.set_message(style(message).dim().to_string());
+        bar.set_draw_target(target);
+        bar.force_draw();
+        bar.enable_steady_tick(Duration::from_millis(80));
+    }
+}
+
+fn format_eta(state: &indicatif::ProgressState) -> String {
+    let pos = state.pos();
+    let len = state.len().unwrap_or(0);
+    if len > 0 && pos >= len {
+        return style("ETA 0s").dim().to_string();
+    }
+    let eta = state.eta();
+    if pos == 0 || eta.is_zero() {
+        return style("ETA …").dim().to_string();
+    }
+    let mut out = String::new();
+    let _ = write!(out, "ETA {}", eta_clock(eta));
+    style(out).cyan().to_string()
+}
+
+fn eta_clock(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        format!("{}s", secs.max(1))
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
     }
 }
 
 impl Progress for Bar {
     fn selected(&self, format: &Format) {
-        *self.1.lock().expect("progress format lock") = Some(format.clone());
+        *self.format.lock().expect("progress format lock") = Some(format.clone());
     }
 
     fn note(&self, message: &str) {
         self.clear();
-        self.0.set_draw_target(ProgressDrawTarget::hidden());
+        self.bar.set_draw_target(ProgressDrawTarget::hidden());
         super::ui::note(message);
     }
 
@@ -594,8 +771,25 @@ impl Progress for Bar {
         self.start_with_target(part, total, already, ProgressDrawTarget::stderr());
     }
 
+    fn start_segments(&self, part: &str, total_segments: u64) {
+        self.start_segments_with_target(part, total_segments, ProgressDrawTarget::stderr());
+    }
+
     fn advance(&self, bytes: u64) {
-        self.0.inc(bytes);
+        if self.segmented.load(Ordering::Relaxed) {
+            self.segment_bytes.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.bar.inc(bytes);
+        }
+    }
+
+    fn advance_segment(&self, bytes: u64) {
+        self.segment_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.bar.inc(1);
+    }
+
+    fn phase(&self, message: &str) {
+        self.phase_with_target(message, ProgressDrawTarget::stderr());
     }
 }
 
@@ -742,14 +936,17 @@ mod tests {
         let bar = Bar::new("video");
         bar.start_with_target("video", Some(41_777_368), 0, target());
         bar.advance(49_152);
-        bar.0.force_draw();
-        assert!(terminal.0.lock().unwrap().visible.contains("41.78 MB"));
+        bar.bar.force_draw();
+        let first = terminal.0.lock().unwrap().visible.clone();
+        assert!(first.contains("41.78 MB"));
+        assert!(first.contains("41.7 MB left"));
+        assert!(first.contains("ETA"));
         bar.note("Trying the available 360p stream.");
         assert!(terminal.0.lock().unwrap().visible.is_empty());
         let start = terminal.0.lock().unwrap().frames.len();
         bar.start_with_target("video", Some(7_128_005), 0, target());
         bar.advance(3_564_002);
-        bar.0.force_draw();
+        bar.bar.force_draw();
         let state = terminal.0.lock().unwrap();
         assert!(
             state.frames[start..]
@@ -758,9 +955,28 @@ mod tests {
         );
         assert!(state.visible.contains("7.13 MB"));
         assert!(state.visible.contains("50%"));
+        assert!(state.visible.contains("3.6 MB left"));
         drop(state);
         bar.clear();
         assert!(terminal.0.lock().unwrap().visible.is_empty());
+    }
+
+    #[test]
+    fn hls_segments_show_percentage_remaining_and_eta() {
+        let terminal = RecordingTerminal::default();
+        let target = || ProgressDrawTarget::term_like(Box::new(terminal.clone()));
+        let bar = Bar::new("video");
+        bar.start_segments_with_target("video", 10, target());
+        bar.advance_segment(1_000_000);
+        bar.advance_segment(1_000_000);
+        bar.bar.force_draw();
+        let visible = terminal.0.lock().unwrap().visible.clone();
+        assert!(visible.contains("20%"), "{visible}");
+        assert!(visible.contains("2/10"), "{visible}");
+        assert!(visible.contains("2.0 MB"), "{visible}");
+        assert!(visible.contains("~8.0 MB left"), "{visible}");
+        assert!(visible.contains("ETA"), "{visible}");
+        bar.clear();
     }
 
     #[test]
@@ -772,6 +988,10 @@ mod tests {
         assert_eq!(clock(4.46), "4.5s");
         assert_eq!(clock(324.5), "5:25");
         assert_eq!(clock(3725.0), "1:02:05");
+        assert_eq!(eta_clock(Duration::from_secs(0)), "1s");
+        assert_eq!(eta_clock(Duration::from_secs(14)), "14s");
+        assert_eq!(eta_clock(Duration::from_secs(125)), "2m 05s");
+        assert_eq!(eta_clock(Duration::from_secs(3840)), "1h 04m");
         assert_eq!(bitrate(832_000), "832 kb/s");
         assert_eq!(bitrate(2_176_000), "2.2 Mb/s");
     }

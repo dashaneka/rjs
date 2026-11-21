@@ -48,6 +48,7 @@ pub(super) async fn download(
     progress: &dyn Progress,
 ) -> Result<PathBuf> {
     let headers = super::request_headers(format);
+    progress.phase("reading playlist…");
     let (mut base, mut text) = fetch_playlist(client, &format.url, &headers).await?;
     if let Some(best) = variants(&text, &base)
         .into_iter()
@@ -75,7 +76,7 @@ pub(super) async fn download(
         }
     }
 
-    progress.start(label, None, 0);
+    progress.start_segments(label, playlist.segments.len() as u64);
     let part = part_path(dest, "part");
     let mut out = BufWriter::with_capacity(256 * 1024, File::create(&part).await?);
     if let Some(init) = &playlist.init {
@@ -92,7 +93,7 @@ pub(super) async fn download(
     .buffered(options.connections.max(1));
     while let Some(data) = pieces.try_next().await? {
         out.write_all(&data).await?;
-        progress.advance(data.len() as u64);
+        progress.advance_segment(data.len() as u64);
     }
     out.flush().await?;
     drop(out);
@@ -102,6 +103,7 @@ pub(super) async fn download(
         fs::rename(&part, dest).await?;
         return Ok(dest.to_path_buf());
     }
+    progress.phase("packaging into MP4…");
     let remuxed = if format.has_audio {
         match run_ffmpeg(
             &[&part],
