@@ -77,14 +77,16 @@ pub fn post_header(first: &Media, count: usize) {
             }
             _ => author.clone(),
         };
-        line += &format!(" {} {}", dot(), style(author).bold());
+        line += &format!(" {} {}", dot(), style(author).white().bold());
     }
     if count > 1 {
         line += &format!(" {} {}", dot(), style(format!("{count} items")).dim());
+    } else if let Some(d) = first.duration {
+        line += &format!(" {} {}", dot(), style(clock(d)).dim());
     }
     println!();
     println!("{line}");
-    caption(first.title.as_deref());
+    title(first.title.as_deref());
     println!();
 }
 
@@ -116,6 +118,16 @@ pub fn profile_header(profile: &Profile) {
         println!("  {} {}", rail(), style(stats.join(" · ")).dim());
     }
     println!();
+}
+
+fn title(text: Option<&str>) {
+    if let Some(text) = text {
+        println!(
+            "  {} {}",
+            rail(),
+            style(truncate_str(text, width() - 4, "…")).bold()
+        );
+    }
 }
 
 fn caption(text: Option<&str>) {
@@ -254,32 +266,80 @@ pub fn summary(totals: &Totals, elapsed: Duration, dir: &Path) {
     );
 }
 
-pub fn media_info(media: &Media, label: Option<&str>) {
-    let mut line = format!("  {}", style(label.unwrap_or(media.kind.name())).bold());
-    if let Some(d) = media.duration {
-        line += &format!(" {} {}", dot(), clock(d));
-    }
-
+pub fn media_info(media: &Media, label: Option<&str>, show_hint: bool) {
     // Pictures come in one size, so a table would only repeat it.
     if media.kind == MediaKind::Image {
+        let mut line = format!("  {}", style(label.unwrap_or(media.kind.name())).bold());
         if let Some(Selection::Single(f)) = media.best() {
             if let Some(dims) = dimensions(f) {
                 line += &format!(" {} {dims}", dot());
             }
+            if let Some(bytes) = f.size {
+                line += &format!(" {} {}", dot(), size(bytes));
+            }
             line += &format!(" {} {}", dot(), f.ext);
         }
         println!("{line}");
+        if show_hint {
+            println!();
+            hint("Drop -i to save it.");
+        }
         return;
+    }
+
+    // For a single video, the post header already showed the duration.
+    let single = label.is_none_or(|l| l == media.kind.name());
+    let mut line = if single {
+        format!(
+            "  {}",
+            style(format!("Formats ({})", media.formats.len())).bold()
+        )
+    } else {
+        let mut s = format!("  {}", style(label.unwrap_or(media.kind.name())).bold());
+        if let Some(d) = media.duration {
+            s += &format!(" {} {}", dot(), clock(d));
+        }
+        if !media.formats.is_empty() {
+            s += &format!(
+                " {} {}",
+                dot(),
+                style(format!("{} formats", media.formats.len())).dim()
+            );
+        }
+        s
+    };
+    if single && media.formats.is_empty() {
+        line = format!("  {}", style("No formats available").dim());
     }
     println!("{line}");
 
-    let default: Vec<&str> = match media.best() {
-        Some(Selection::Single(f)) => vec![&f.id],
-        Some(Selection::Merge { video, audio }) => vec![&video.id, &audio.id],
-        None => vec![],
+    let best = media.best();
+    let is_default = |f: &Format| match best {
+        Some(Selection::Single(s)) => std::ptr::eq(f, s),
+        Some(Selection::Merge { video, audio }) => std::ptr::eq(f, video) || std::ptr::eq(f, audio),
+        None => false,
     };
-    let rows: Vec<[String; 7]> = media
-        .formats
+
+    // Group video streams first (highest resolution & bitrate at the top), then audio-only streams.
+    let mut ordered: Vec<&Format> = media.formats.iter().collect();
+    ordered.sort_by(|a, b| {
+        let group = |f: &Format| u8::from(!f.has_video);
+        let pixels = |f: &Format| match (f.width, f.height) {
+            (Some(w), Some(h)) => u64::from(w) * u64::from(h),
+            (Some(s), None) | (None, Some(s)) => u64::from(s) * u64::from(s),
+            (None, None) => 0,
+        };
+        group(a)
+            .cmp(&group(b))
+            .then_with(|| is_default(b).cmp(&is_default(a)))
+            .then_with(|| pixels(b).cmp(&pixels(a)))
+            .then_with(|| b.has_audio.cmp(&a.has_audio))
+            .then_with(|| b.audio_default.cmp(&a.audio_default))
+            .then_with(|| b.bitrate.unwrap_or(0).cmp(&a.bitrate.unwrap_or(0)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let rows: Vec<[String; 8]> = ordered
         .iter()
         .map(|f| {
             [
@@ -287,11 +347,15 @@ pub fn media_info(media: &Media, label: Option<&str>) {
                 f.ext.clone(),
                 dimensions(f).unwrap_or_else(|| "–".into()),
                 f.bitrate.map(bitrate).unwrap_or_else(|| "–".into()),
-                f.codec.clone().unwrap_or_else(|| "–".into()),
+                f.size.map(size).unwrap_or_else(|| "–".into()),
+                f.codec
+                    .as_deref()
+                    .and_then(|c| pretty_codec(c, f.has_video, f.has_audio))
+                    .unwrap_or_else(|| "–".into()),
                 match (f.has_video, f.has_audio) {
-                    (true, true) => "video + audio",
+                    (true, true) => "video + sound",
                     (true, false) => "video only",
-                    (false, true) => "audio only",
+                    (false, true) => "sound only",
                     (false, false) => "image",
                 }
                 .into(),
@@ -301,14 +365,17 @@ pub fn media_info(media: &Media, label: Option<&str>) {
         .collect();
 
     let head = [
-        "FORMAT",
-        "TYPE",
+        "ID",
+        "EXT",
         "RESOLUTION",
         "BITRATE",
+        "SIZE",
         "CODEC",
-        "CONTENT",
-        "LANGUAGE",
+        "STREAM",
+        "LANG",
     ];
+    // Right-align numeric columns so sizes and bitrates line up cleanly.
+    let right_aligned = [false, false, false, true, true, false, false, false];
     // Leave out columns the site gave no information for.
     let shown: Vec<usize> = (0..head.len())
         .filter(|&col| rows.iter().any(|row| row[col] != "–"))
@@ -319,12 +386,17 @@ pub fn media_info(media: &Media, label: Option<&str>) {
             *w = (*w).max(console::measure_text_width(cell));
         }
     }
-    let render = |cells: &[String; 7], style: &Style| {
+    let render = |cells: &[String; 8], style: &Style| {
         shown
             .iter()
             .map(|&col| {
                 let w = widths[col];
-                style.apply_to(format!("{:<w$}", cells[col])).to_string()
+                let padded = if right_aligned[col] {
+                    format!("{:>w$}", cells[col])
+                } else {
+                    format!("{:<w$}", cells[col])
+                };
+                style.apply_to(padded).to_string()
             })
             .collect::<Vec<_>>()
             .join("  ")
@@ -334,14 +406,25 @@ pub fn media_info(media: &Media, label: Option<&str>) {
         .map(|&col| "─".repeat(widths[col]))
         .collect::<Vec<_>>()
         .join("  ");
+    let soft_rule = shown
+        .iter()
+        .map(|&col| "·".repeat(widths[col]))
+        .collect::<Vec<_>>()
+        .join("  ");
 
+    println!();
     println!(
         "    {}",
         render(&head.map(String::from), &Style::new().dim())
     );
     println!("    {}", style(rule).dim());
-    for (f, row) in media.formats.iter().zip(&rows) {
-        if default.contains(&f.id.as_str()) {
+    let mut prev_video = None;
+    for (f, row) in ordered.iter().zip(&rows) {
+        if prev_video == Some(true) && !f.has_video {
+            println!("    {}", style(&soft_rule).dim());
+        }
+        prev_video = Some(f.has_video);
+        if is_default(f) {
             println!(
                 "  {} {}  {}",
                 style("▸").cyan().bold(),
@@ -360,6 +443,74 @@ pub fn media_info(media: &Media, label: Option<&str>) {
         }
     }
     println!();
+
+    if show_hint && let Some(selection) = best {
+        match selection {
+            Selection::Merge { video, audio } => {
+                hint(&format!(
+                    "Default pick: {} + {} (ffmpeg will stitch them together)",
+                    video.id, audio.id
+                ));
+                hint("Drop -i to grab it, --choose to pick, or -f <ID> / --audio.");
+            }
+            Selection::Single(f) => {
+                hint(&format!(
+                    "Default pick: {} (ready to roll — single file)",
+                    f.id
+                ));
+                hint("Drop -i to grab it, --choose to pick, or -f <ID>.");
+            }
+        }
+    }
+}
+
+/// Turns raw codec strings like `vp09.00.20.08.01.05.01.06.00,mp4a.40.2` into
+/// something humans actually read (`VP9` or `VP9 + AAC`).
+fn pretty_codec(raw: &str, has_video: bool, has_audio: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let low = token.to_ascii_lowercase();
+        let (label, is_audio) = if low.starts_with("avc1") || low.contains("264") {
+            ("H.264", false)
+        } else if low.starts_with("hvc1")
+            || low.starts_with("hev1")
+            || low.contains("265")
+            || low.contains("hevc")
+            || low.contains("bytevc1")
+        {
+            ("H.265", false)
+        } else if low.starts_with("vp09") || low.starts_with("vp9") {
+            ("VP9", false)
+        } else if low.starts_with("vp08") || low.starts_with("vp8") {
+            ("VP8", false)
+        } else if low.starts_with("av01") || low == "av1" {
+            ("AV1", false)
+        } else if low.starts_with("mp4a") || low == "aac" {
+            ("AAC", true)
+        } else if low.contains("opus") {
+            ("Opus", true)
+        } else if low.contains("vorbis") {
+            ("Vorbis", true)
+        } else if low.starts_with("ec-3") || low.starts_with("ec3") {
+            ("EAC-3", true)
+        } else if low.starts_with("ac-3") || low.starts_with("ac3") {
+            ("AC-3", true)
+        } else if low.starts_with("mp3") || low == "mp4a.40.34" {
+            ("MP3", true)
+        } else {
+            (token, !has_video && has_audio)
+        };
+        if has_video && !has_audio && is_audio {
+            continue;
+        }
+        if !has_video && has_audio && !is_audio {
+            continue;
+        }
+        if !parts.iter().any(|p| p == label) {
+            parts.push(label.to_owned());
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" + "))
 }
 
 pub fn hint(text: &str) {
@@ -623,5 +774,26 @@ mod tests {
         assert_eq!(clock(3725.0), "1:02:05");
         assert_eq!(bitrate(832_000), "832 kb/s");
         assert_eq!(bitrate(2_176_000), "2.2 Mb/s");
+    }
+
+    #[test]
+    fn simplifies_codec_names() {
+        assert_eq!(
+            pretty_codec("avc1.4D400C,mp4a.40.2", true, true).as_deref(),
+            Some("H.264 + AAC")
+        );
+        assert_eq!(
+            pretty_codec("vp09.00.20.08.01.05.01.06.00,mp4a.40.2", true, false).as_deref(),
+            Some("VP9")
+        );
+        assert_eq!(
+            pretty_codec("av01.0.00M.08.0.110.05.01.06.0", true, false).as_deref(),
+            Some("AV1")
+        );
+        assert_eq!(
+            pretty_codec("mp4a.40.5", false, true).as_deref(),
+            Some("AAC")
+        );
+        assert_eq!(pretty_codec("opus", false, true).as_deref(), Some("Opus"));
     }
 }

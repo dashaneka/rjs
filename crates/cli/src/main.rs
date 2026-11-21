@@ -178,7 +178,7 @@ impl Session {
         for (i, media) in items.iter().enumerate() {
             let label = ui::item_label(media, i + 1, items.len());
             if self.args.info {
-                ui::media_info(media, Some(&label));
+                ui::media_info(media, Some(&label), i + 1 == items.len());
             } else {
                 self.save(media, &label, &output).await;
             }
@@ -192,7 +192,7 @@ impl Session {
         drop(spin);
         ui::post_header(&avatar, 1);
         if self.args.info {
-            ui::media_info(&avatar, Some("avatar"));
+            ui::media_info(&avatar, Some("avatar"), true);
         } else {
             let output = self.args.output.clone();
             self.save(&avatar, "avatar", &output).await;
@@ -371,7 +371,7 @@ fn choose_format(media: &Media) -> Result<Option<String>> {
                 .into(),
         ));
     }
-    ui::media_info(media, None);
+    ui::media_info(media, None, false);
     ui::note("Enter = best  ·  audio = soundtrack only  ·  video = silent video");
     ui::note("Mix & match: VIDEO_ID+AUDIO_ID  ·  Video without sound: VIDEO_ID+none");
     loop {

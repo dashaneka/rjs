@@ -8,7 +8,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
-use super::{dimension, number, text};
+use super::{dimension, number, text, unique_ids};
 use crate::error::fail;
 use crate::{Client, Error, Format, Media, MediaKind, Platform, Result};
 
@@ -95,24 +95,27 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
             text(&response, "/streamingData/hlsManifestUrl").filter(|url| media_url(url).is_some())
         {
             let headers = vec![("User-Agent".into(), ua.into())];
-            if let Ok(mut formats) =
-                crate::download::hls::formats(client, &manifest, &headers).await
-            {
-                for format in &mut formats {
-                    if !format.has_video {
+            if let Ok(formats) = crate::download::hls::formats(client, &manifest, &headers).await {
+                let mut seen_urls = std::collections::HashSet::new();
+                for format in formats {
+                    if !seen_urls.insert(format.url.clone()) {
                         continue;
                     }
-                    if let Some(itag) = Url::parse(&format.url).ok().and_then(|u| {
-                        let parts: Vec<_> = u.path_segments()?.collect();
-                        parts
-                            .windows(2)
-                            .find(|p| p[0] == "itag")
-                            .map(|p| p[1].to_owned())
-                    }) {
+                    let mut format = format;
+                    if format.has_video
+                        && let Some(itag) = Url::parse(&format.url).ok().and_then(|u| {
+                            let parts: Vec<_> = u.path_segments()?.collect();
+                            parts
+                                .windows(2)
+                                .find(|p| p[0] == "itag")
+                                .map(|p| p[1].to_owned())
+                        })
+                    {
                         format.id = format!("hls-{itag}");
                     }
+                    media.formats.push(format);
                 }
-                media.formats.extend(formats);
+                unique_ids(&mut media.formats);
             }
         }
         // Keep all offered resolutions. Don't mistake a first-byte probe for

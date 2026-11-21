@@ -267,11 +267,10 @@ fn variants(text: &str, base: &Url) -> Vec<Format> {
             continue;
         };
         let group = attrs.get("GROUP-ID").map(String::as_str).unwrap_or("audio");
-        let lang = attrs
-            .get("LANGUAGE")
-            .map(String::as_str)
-            .unwrap_or("unknown");
-        let base_id = format!("hls-audio-{group}-{lang}");
+        let base_id = match attrs.get("LANGUAGE").filter(|l| !l.is_empty()) {
+            Some(lang) => format!("hls-audio-{group}-{lang}"),
+            None => format!("hls-audio-{group}"),
+        };
         let mut id = base_id.clone();
         if !ids.insert(id.clone()) {
             let mut n = 2;
