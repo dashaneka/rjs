@@ -10,27 +10,28 @@ use rjs_core::{Client, DownloadOptions, Media, Result, Selection};
 
 const EXAMPLES: &str = "\
 Examples:
-  rjs \"https://youtu.be/jNQXAC9IVRw\"          Grab a video in its best quality
-  rjs -i \"<link>\"                             Peek at formats without downloading
-  rjs --choose \"<link>\"                       Pick video/audio from a menu
-  rjs --audio \"<link>\"                        Just the soundtrack, please
-  rjs -f 720 \"<link>\"                         Cap at 720p (or -f 137+140 by ID)
-  rjs -o ~/Videos \"<link>\"                    Save somewhere tidier
-  rjs -l 10 \"https://www.tiktok.com/@name\"    Latest 10 posts from a profile
-  rjs -b chrome \"<instagram story link>\"      Borrow your browser logins";
+  rjs \"https://youtu.be/jNQXAC9IVRw\"              Grab a video in its best quality
+  rjs -t --subs \"https://youtu.be/jNQXAC9IVRw\"    Save with title + English subtitles
+  rjs -i \"<link>\"                                 Peek at formats & subtitles
+  rjs --choose \"<link>\"                           Pick video/audio from a menu
+  rjs --audio \"<link>\"                            Just the soundtrack, please
+  rjs -f 720 \"<link>\"                             Cap at 720p (or -f 137+140 by ID)
+  rjs -l 5 \"https://youtube.com/playlist?list=..\" First 5 videos of a playlist
+  rjs -o ~/Videos \"<link>\"                        Save somewhere tidier
+  rjs -b chrome \"<instagram story link>\"          Borrow your browser logins";
 
 /// Grab videos and pictures from YouTube, TikTok, Instagram, Facebook, X and Pinterest.
 ///
 /// Also handles Pornhub, YouPorn, RedTube, Eporner, XVideos, XNXX, xHamster and SpankBang.
-/// Hand it a post link to grab it, or a TikTok profile / Pinterest board to pull the whole stash.
+/// Hand it a post link to grab it, or a YouTube playlist / TikTok profile / Pinterest board to pull the whole stash.
 #[derive(Parser)]
 #[command(version, after_help = EXAMPLES)]
 struct Args {
-    /// Post, video, board, or profile links (quote links with `&` so your shell behaves).
+    /// Post, video, playlist, board, or profile links (quote links with `&` so your shell behaves).
     #[arg(required = true, value_name = "LINK")]
     links: Vec<String>,
 
-    /// Show details and available formats without downloading anything.
+    /// Show details, formats, and subtitles without downloading anything.
     #[arg(short, long, help_heading = "Quality & inspection")]
     info: bool,
 
@@ -50,6 +51,17 @@ struct Args {
     #[arg(long, conflicts_with = "format", help_heading = "Quality & inspection")]
     audio: bool,
 
+    /// Also save subtitles as `.vtt` (`--subs` = `en`, or `--subs=en,es`, `--subs=all`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "en",
+        value_name = "LANG",
+        help_heading = "Quality & inspection"
+    )]
+    subs: Option<String>,
+
     /// Folder to save files into.
     #[arg(
         short,
@@ -59,6 +71,10 @@ struct Args {
         help_heading = "Saving"
     )]
     output: PathBuf,
+
+    /// Name files after the video/post title instead of `author_id`.
+    #[arg(short, long, help_heading = "Saving")]
+    title: bool,
 
     /// Re-download even if the file is already sitting there.
     #[arg(long, help_heading = "Saving")]
@@ -75,11 +91,16 @@ struct Args {
     connections: u16,
 
     /// Grab only the profile picture (TikTok or Pinterest).
-    #[arg(short, long, help_heading = "Profiles & boards")]
+    #[arg(short, long, help_heading = "Playlists, profiles & boards")]
     avatar: bool,
 
-    /// For profiles & boards: stop after N posts, newest first.
-    #[arg(short, long, value_name = "N", help_heading = "Profiles & boards")]
+    /// Stop after N videos/posts, in order.
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        help_heading = "Playlists, profiles & boards"
+    )]
     limit: Option<usize>,
 
     /// Borrow logins from a browser: chrome, chromium, brave, edge, or firefox.
@@ -122,6 +143,7 @@ async fn main() -> ExitCode {
                 args.format.clone()
             },
             skip_existing: !args.force,
+            use_title: args.title,
         },
         totals: ui::Totals::default(),
         client,
@@ -201,14 +223,22 @@ impl Session {
     }
 
     async fn profile(&mut self, link: &str) -> Result<()> {
-        let spin = ui::Spinner::new("Scouting the profile…");
+        let is_playlist = link.contains("playlist");
+        let spin = ui::Spinner::new(if is_playlist {
+            "Scouting the playlist…"
+        } else {
+            "Scouting the profile…"
+        });
         let mut profile = rjs_core::profile(&self.client, link).await?;
         drop(spin);
+        let is_youtube = profile.platform == rjs_core::Platform::YouTube;
         ui::profile_header(&profile);
         if self.args.info {
-            ui::hint(
-                "Drop --info to download the avatar and everything here (or add --limit N if you value your disk space).",
-            );
+            ui::hint(if is_youtube {
+                "Drop --info to download every video here (or add --limit N if you value your disk space)."
+            } else {
+                "Drop --info to download the avatar and everything here (or add --limit N if you value your disk space)."
+            });
             return Ok(());
         }
 
@@ -222,11 +252,17 @@ impl Session {
         let mut posts = 0;
         let mut last_post = None;
         'pages: loop {
-            let spin = ui::Spinner::new(if posts == 0 {
-                "Fetching the first batch of posts…"
+            if posts >= limit {
+                break;
+            }
+            let message = if is_youtube {
+                format!("Resolving video {}…", posts + 1)
+            } else if posts == 0 {
+                "Fetching the first batch of posts…".into()
             } else {
-                "Flipping to the next page…"
-            });
+                "Flipping to the next page…".into()
+            };
+            let spin = ui::Spinner::new(&message);
             let page = profile.next_page(&self.client).await?;
             drop(spin);
             let Some(page) = page else {
@@ -252,6 +288,8 @@ impl Session {
         if posts == 0 {
             ui::note(if profile.private {
                 "This account is locked tight (private), so its posts are off-limits."
+            } else if is_youtube {
+                "No downloadable videos found in this playlist."
             } else {
                 "Nothing here — this account is a ghost town."
             });
@@ -294,6 +332,7 @@ impl Session {
             Ok(saved) if saved.skipped => {
                 ui::skipped(label, &saved.path);
                 self.totals.skipped += 1;
+                self.save_subtitles(media, &saved.path).await;
             }
             Ok(saved) => {
                 let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
@@ -301,10 +340,57 @@ impl Session {
                 ui::saved(label, actual_format.as_ref(), bytes, &saved.path);
                 self.totals.saved += 1;
                 self.totals.bytes += bytes;
+                self.save_subtitles(media, &saved.path).await;
             }
             Err(e) => {
                 ui::item_failed(label, &e);
                 self.totals.failed += 1;
+            }
+        }
+    }
+
+    async fn save_subtitles(&mut self, media: &Media, media_path: &Path) {
+        let Some(wanted) = self.args.subs.as_deref() else {
+            return;
+        };
+        if media.kind != rjs_core::MediaKind::Video {
+            return;
+        }
+        if media.subtitles.is_empty() {
+            ui::note("No subtitles available for this video.");
+            return;
+        }
+        let picked = media.select_subtitles(wanted);
+        if picked.is_empty() {
+            ui::note(&format!(
+                "No subtitles matched \"{wanted}\" (run with -i to see available languages)."
+            ));
+            return;
+        }
+        for sub in picked {
+            let label = format!("subs {}", sub.lang);
+            match rjs_core::download_subtitle(
+                &self.client,
+                sub,
+                media_path,
+                self.options.skip_existing,
+            )
+            .await
+            {
+                Ok(saved) if saved.skipped => {
+                    ui::skipped(&label, &saved.path);
+                    self.totals.skipped += 1;
+                }
+                Ok(saved) => {
+                    let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
+                    ui::saved(&label, None, bytes, &saved.path);
+                    self.totals.saved += 1;
+                    self.totals.bytes += bytes;
+                }
+                Err(e) => {
+                    ui::item_failed(&label, &e);
+                    self.totals.failed += 1;
+                }
             }
         }
     }
@@ -413,6 +499,13 @@ mod tests {
         assert!(Args::try_parse_from(["rjs", "--choose", "--audio", "link"]).is_err());
         assert!(Args::try_parse_from(["rjs", "--choose", "-f", "137", "link"]).is_err());
         assert!(Args::try_parse_from(["rjs", "--choose", "--info", "link"]).is_err());
+
+        let titled = Args::try_parse_from(["rjs", "-t", "--subs", "link"]).unwrap();
+        assert!(titled.title);
+        assert_eq!(titled.subs.as_deref(), Some("en"));
+
+        let multi_subs = Args::try_parse_from(["rjs", "--subs=en,es", "link"]).unwrap();
+        assert_eq!(multi_subs.subs.as_deref(), Some("en,es"));
     }
 
     #[test]
@@ -443,7 +536,9 @@ mod tests {
             author: None,
             thumbnail: None,
             duration: None,
+            index: None,
             formats: vec![],
+            subtitles: vec![],
         };
         assert!(choose_format(&media).is_err());
     }

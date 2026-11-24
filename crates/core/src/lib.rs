@@ -23,9 +23,11 @@ mod profile;
 
 pub use client::Client;
 pub use cookies::Cookie;
-pub use download::{DownloadOptions, NoProgress, Progress, Saved, download_media};
+pub use download::{
+    DownloadOptions, NoProgress, Progress, Saved, download_media, download_subtitle,
+};
 pub use error::{Error, Result};
-pub use media::{Format, Media, MediaKind, Protocol, Selection};
+pub use media::{Format, Media, MediaKind, Protocol, Selection, Subtitle};
 pub use platform::Platform;
 pub use profile::Profile;
 

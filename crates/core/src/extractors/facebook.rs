@@ -63,7 +63,9 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         author,
         thumbnail: None,
         duration: None,
+        index: None,
         formats,
+        subtitles: Vec::new(),
     }])
 }
 

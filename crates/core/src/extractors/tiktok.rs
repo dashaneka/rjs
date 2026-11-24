@@ -356,7 +356,9 @@ fn item_media(item: &Value) -> Vec<Media> {
         author: text(item, "/author/uniqueId"),
         thumbnail: text(item, "/video/cover"),
         duration: number(item, "/video/duration").map(|s| s as f64),
+        index: None,
         formats: Vec::new(),
+        subtitles: Vec::new(),
     };
 
     if let Some(images) = item.pointer("/imagePost/images").and_then(Value::as_array) {
@@ -378,6 +380,7 @@ fn item_media(item: &Value) -> Vec<Media> {
                         id.clone()
                     },
                     duration: None,
+                    index: many.then_some(i + 1),
                     formats: with_referer(vec![format]),
                     ..base.clone()
                 })
@@ -454,7 +457,9 @@ fn avatar_media(user: &Value) -> Option<Media> {
         author: text(user, "/uniqueId"),
         thumbnail: None,
         duration: None,
+        index: None,
         formats: with_referer(vec![Format::image("avatar", url)]),
+        subtitles: Vec::new(),
     })
 }
 

@@ -28,8 +28,9 @@ fn resolve(input: &str) -> Result<(Url, Platform)> {
     Ok((url, platform))
 }
 
-/// Walks through the posts of a profile (or Pinterest board) a page at a time.
+/// Walks through the posts of a profile, Pinterest board, or YouTube playlist a page at a time.
 pub(crate) enum Pager {
+    YouTube(youtube::Pager),
     TikTok(tiktok::Pager),
     Pinterest(pinterest::Pager),
 }
@@ -38,6 +39,7 @@ impl Pager {
     /// The next batch of posts, possibly empty; `None` once there are no more.
     pub(crate) async fn next(&mut self, client: &Client) -> Result<Option<Vec<Media>>> {
         match self {
+            Self::YouTube(pager) => pager.next(client).await,
             Self::TikTok(pager) => pager.next(client).await,
             Self::Pinterest(pager) => pager.next(client).await,
         }
@@ -46,6 +48,7 @@ impl Pager {
 
 pub(crate) fn is_profile(input: &str) -> bool {
     match resolve(input) {
+        Ok((url, Platform::YouTube)) => youtube::is_profile(&url),
         Ok((url, Platform::TikTok)) => tiktok::is_profile(&url),
         Ok((url, Platform::Pinterest)) => pinterest::is_profile(&url),
         _ => false,
@@ -54,11 +57,12 @@ pub(crate) fn is_profile(input: &str) -> bool {
 
 pub(crate) async fn profile(client: &Client, input: &str) -> Result<Profile> {
     match resolve(input)? {
+        (url, Platform::YouTube) => youtube::profile(client, &url).await,
         (url, Platform::TikTok) => tiktok::profile(client, &url).await,
         (url, Platform::Pinterest) => pinterest::profile(client, &url).await,
         (_, platform) => Err(fail(
             platform,
-            "whole profiles can only be downloaded from TikTok and Pinterest for now",
+            "whole profiles and playlists can only be downloaded from YouTube, TikTok and Pinterest for now",
         )),
     }
 }

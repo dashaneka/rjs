@@ -79,7 +79,9 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
                 author: text(&tweet, "/user/screen_name"),
                 thumbnail: text(item, "/media_url_https"),
                 duration: number(item, "/video_info/duration_millis").map(|ms| ms as f64 / 1000.0),
+                index: many.then_some(i + 1),
                 formats,
+                subtitles: Vec::new(),
             })
         })
         .collect())

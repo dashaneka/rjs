@@ -94,14 +94,24 @@ pub fn post_header(first: &Media, count: usize) {
 }
 
 pub fn profile_header(profile: &Profile) {
+    let is_playlist = profile.platform == Platform::YouTube;
+    let heading = if is_playlist {
+        profile.username.clone()
+    } else {
+        format!("@{}", profile.username)
+    };
     let mut line = format!(
         "  {} {} {}",
         badge(profile.platform),
         dot(),
-        style(format!("@{}", profile.username)).bold()
+        style(heading).bold()
     );
     if let Some(name) = profile.name.as_deref().filter(|n| *n != profile.username) {
-        line += &format!("  {}", style(name).dim());
+        if is_playlist {
+            line += &format!(" {} {}", dot(), style(format!("by {name}")).dim());
+        } else {
+            line += &format!("  {}", style(name).dim());
+        }
     }
     println!();
     println!("{line}");
@@ -109,7 +119,12 @@ pub fn profile_header(profile: &Profile) {
 
     let mut stats = Vec::new();
     if let Some(n) = profile.post_count {
-        stats.push(format!("{} posts", compact(n)));
+        let noun = if is_playlist {
+            if n == 1 { "video" } else { "videos" }
+        } else {
+            "posts"
+        };
+        stats.push(format!("{} {noun}", compact(n)));
     }
     if let Some(n) = profile.follower_count {
         stats.push(format!("{} followers", compact(n)));
@@ -446,6 +461,33 @@ pub fn media_info(media: &Media, label: Option<&str>, show_hint: bool) {
         }
     }
     println!();
+
+    if !media.subtitles.is_empty() {
+        let shown: Vec<String> = media
+            .subtitles
+            .iter()
+            .take(8)
+            .map(|s| {
+                if s.auto {
+                    format!("{} (auto)", s.lang)
+                } else {
+                    s.lang.clone()
+                }
+            })
+            .collect();
+        let extra = media.subtitles.len().saturating_sub(shown.len());
+        let list = if extra > 0 {
+            format!("{}, +{extra} more", shown.join(", "))
+        } else {
+            shown.join(", ")
+        };
+        println!(
+            "  {} {}  {}",
+            style("Subtitles:").dim(),
+            list,
+            style("(use --subs or --subs=LANG)").dim()
+        );
+    }
 
     if show_hint && let Some(selection) = best {
         match selection {

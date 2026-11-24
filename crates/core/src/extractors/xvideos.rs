@@ -71,7 +71,9 @@ pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> R
         author: None,
         thumbnail: setting("ThumbUrl169").or_else(|| setting("ThumbUrl")),
         duration: meta(html, "og:duration").and_then(|d| d.parse().ok()),
+        index: None,
         formats: with_referer(formats, &referer),
+        subtitles: Vec::new(),
     }])
 }
 

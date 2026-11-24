@@ -1,6 +1,7 @@
-//! YouTube's player API. Requests and downloads stay inside rjs: no helper
-//! executable, JavaScript runtime, or third-party extraction service.
+//! YouTube's player and browse APIs. Requests and downloads stay inside rjs: no
+//! helper executable, JavaScript runtime, or third-party extraction service.
 
+use std::collections::{HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -10,26 +11,185 @@ use sha1::{Digest, Sha1};
 
 use super::{dimension, number, text, unique_ids};
 use crate::error::fail;
-use crate::{Client, Error, Format, Media, MediaKind, Platform, Result};
+use crate::{Client, Error, Format, Media, MediaKind, Platform, Profile, Result, Subtitle};
 
 const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player";
+const BROWSE: &str = "https://www.youtube.com/youtubei/v1/browse";
 const ORIGIN: &str = "https://www.youtube.com";
 // VisionOS exposes ordinary URLs without a JS challenge. Android is still
 // useful for videos (including made-for-kids videos) that VisionOS refuses.
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const WEB_CLIENT_VERSION: &str = "2.20250101.00.00";
+
+pub(super) fn is_profile(url: &Url) -> bool {
+    playlist_id(url).is_some()
+}
 
 pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
     let id = video_id(url).ok_or_else(|| {
         fail(
             Platform::YouTube,
-            "send a YouTube video or Shorts link; playlists and channels aren't supported",
+            "send a YouTube video, Shorts, or playlist link; channels aren't supported yet",
         )
     })?;
+    extract_video(client, &id, None).await
+}
+
+pub(super) async fn profile(client: &Client, url: &Url) -> Result<Profile> {
+    let list_id = playlist_id(url).ok_or_else(|| {
+        fail(
+            Platform::YouTube,
+            "couldn't find the playlist ID in this link",
+        )
+    })?;
+    // Seed session cookies and visitor data once so every video in the playlist can reuse them.
+    let page = client
+        .page(&format!(
+            "https://www.youtube.com/playlist?list={list_id}&hl=en"
+        ))
+        .await
+        .ok();
+    let visitor = page.as_ref().and_then(|p| visitor_data(&p.html));
+    let data = browse(
+        client,
+        json!({
+            "context": {"client": web_client()},
+            "browseId": format!("VL{list_id}"),
+        }),
+        visitor.as_deref(),
+    )
+    .await?;
+
+    let mut seen = HashSet::new();
+    let (ids, continuation) = collect_playlist_items(&data, &mut seen);
+    let title = text(&data, "/metadata/playlistMetadataRenderer/title")
+        .or_else(|| text(&data, "/header/pageHeaderRenderer/pageTitle"))
+        .or_else(|| text(&data, "/header/playlistHeaderRenderer/title/simpleText"));
+    let bio = text(&data, "/metadata/playlistMetadataRenderer/description").or_else(|| {
+        text(
+            &data,
+            "/header/playlistHeaderRenderer/descriptionText/simpleText",
+        )
+    });
+    let (author, post_count) = playlist_header_stats(&data);
+
+    if title.is_none() && ids.is_empty() {
+        return Err(fail(
+            Platform::YouTube,
+            "playlist not found (it may be private, deleted, or an auto-generated Mix)",
+        ));
+    }
+
+    Ok(Profile {
+        platform: Platform::YouTube,
+        username: title.clone().unwrap_or_else(|| list_id.clone()),
+        name: author,
+        bio,
+        post_count: post_count.or_else(|| (!ids.is_empty()).then_some(ids.len() as u64)),
+        follower_count: None,
+        private: false,
+        avatar: None,
+        pager: super::Pager::YouTube(Pager {
+            pending: VecDeque::from(ids),
+            continuation,
+            seen,
+            visitor,
+        }),
+    })
+}
+
+/// Walks a YouTube playlist one video at a time so `--limit N` only resolves N videos.
+pub(crate) struct Pager {
+    pending: VecDeque<String>,
+    continuation: Option<String>,
+    seen: HashSet<String>,
+    visitor: Option<String>,
+}
+
+impl Pager {
+    pub(crate) async fn next(&mut self, client: &Client) -> Result<Option<Vec<Media>>> {
+        loop {
+            if let Some(id) = self.pending.pop_front() {
+                // One unavailable or private video shouldn't abort the rest of the playlist.
+                return match extract_video(client, &id, self.visitor.as_deref()).await {
+                    Ok(media) => Ok(Some(media)),
+                    Err(_) => Ok(Some(Vec::new())),
+                };
+            }
+            let Some(token) = self.continuation.take() else {
+                return Ok(None);
+            };
+            let data = browse(
+                client,
+                json!({
+                    "context": {"client": web_client()},
+                    "continuation": token,
+                }),
+                self.visitor.as_deref(),
+            )
+            .await?;
+            let (ids, next_token) = collect_playlist_items(&data, &mut self.seen);
+            self.continuation = next_token;
+            if ids.is_empty() {
+                return Ok(None);
+            }
+            self.pending.extend(ids);
+        }
+    }
+}
+
+async fn browse(client: &Client, payload: Value, visitor: Option<&str>) -> Result<Value> {
+    let mut request = client
+        .http
+        .post(BROWSE)
+        .header(reqwest::header::ORIGIN, ORIGIN)
+        .header("X-Youtube-Client-Name", "1")
+        .header("X-Youtube-Client-Version", WEB_CLIENT_VERSION);
+    if let Some(visitor) = visitor {
+        request = request.header("X-Goog-Visitor-Id", visitor);
+    }
+    if let Some(auth) = sapisidhash_header(client) {
+        request = request
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .header("X-Origin", ORIGIN);
+    }
+    Ok(request
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?)
+}
+
+fn web_client() -> Value {
+    json!({
+        "clientName": "WEB",
+        "clientVersion": WEB_CLIENT_VERSION,
+        "hl": "en",
+        "timeZone": "UTC",
+        "utcOffsetMinutes": 0
+    })
+}
+
+async fn extract_video(
+    client: &Client,
+    id: &str,
+    known_visitor: Option<&str>,
+) -> Result<Vec<Media>> {
     // Keep the watch-page cookies and visitor header in the same HTTP session.
     // Without this header VisionOS can return LOGIN_REQUIRED for public videos.
-    let watch = format!("https://www.youtube.com/watch?v={id}&hl=en");
-    let page = client.page(&watch).await.ok();
-    let visitor = page.as_ref().and_then(|p| visitor_data(&p.html));
+    let visitor = match known_visitor {
+        Some(v) => Some(v.to_owned()),
+        None => {
+            let watch = format!("https://www.youtube.com/watch?v={id}&hl=en");
+            client
+                .page(&watch)
+                .await
+                .ok()
+                .and_then(|p| visitor_data(&p.html))
+        }
+    };
     let auth = sapisidhash_header(client);
     let mut last_status = None;
     let mut last_reason = None;
@@ -88,7 +248,7 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
                 "live streams aren't supported; try a finished video",
             ));
         }
-        let mut media = read_media(&response, &id, ua);
+        let mut media = read_media(&response, id, ua);
         // VisionOS can also offer higher-bitrate HLS qualities (e.g. itag 616).
         // An HLS fetch failure must not discard otherwise usable direct URLs.
         if let Some(manifest) =
@@ -96,7 +256,7 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         {
             let headers = vec![("User-Agent".into(), ua.into())];
             if let Ok(formats) = crate::download::hls::formats(client, &manifest, &headers).await {
-                let mut seen_urls = std::collections::HashSet::new();
+                let mut seen_urls = HashSet::new();
                 for format in formats {
                     if !seen_urls.insert(format.url.clone()) {
                         continue;
@@ -185,6 +345,13 @@ fn visitor_data(html: &str) -> Option<String> {
     })
 }
 
+fn is_valid_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
 fn video_id(url: &Url) -> Option<String> {
     let host = url.host_str()?;
     let parts: Vec<_> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
@@ -204,11 +371,148 @@ fn video_id(url: &Url) -> Option<String> {
             _ => return None,
         }
     };
-    (id.len() == 11
-        && id
+    is_valid_video_id(&id).then_some(id)
+}
+
+fn playlist_id(url: &Url) -> Option<String> {
+    let parts: Vec<_> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if parts.as_slice() != ["playlist"] {
+        return None;
+    }
+    let list = url
+        .query_pairs()
+        .find(|(key, _)| key == "list")?
+        .1
+        .into_owned();
+    (!list.is_empty()
+        && list
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
-    .then_some(id)
+    .then_some(list)
+}
+
+/// Extracts ordered video IDs and the next continuation token from a `browse`
+/// playlist response, supporting both newer `lockupViewModel` and classic
+/// `playlistVideoRenderer` payloads.
+fn collect_playlist_items(
+    value: &Value,
+    seen: &mut HashSet<String>,
+) -> (Vec<String>, Option<String>) {
+    let mut ids = Vec::new();
+    let mut continuation = None;
+    walk_playlist(value, seen, &mut ids, &mut continuation);
+    (ids, continuation)
+}
+
+fn walk_playlist(
+    value: &Value,
+    seen: &mut HashSet<String>,
+    ids: &mut Vec<String>,
+    continuation: &mut Option<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(vm) = map.get("lockupViewModel")
+                && vm["contentType"].as_str() == Some("LOCKUP_CONTENT_TYPE_VIDEO")
+                && let Some(id) = text(vm, "/contentId")
+                && is_valid_video_id(&id)
+                && seen.insert(id.clone())
+            {
+                ids.push(id);
+            }
+            if let Some(renderer) = map.get("playlistVideoRenderer")
+                && let Some(id) = text(renderer, "/videoId")
+                && is_valid_video_id(&id)
+                && seen.insert(id.clone())
+            {
+                ids.push(id);
+            }
+            if continuation.is_none()
+                && let Some(cont) = map
+                    .get("continuationItemViewModel")
+                    .or_else(|| map.get("continuationItemRenderer"))
+            {
+                *continuation = find_continuation_token(cont);
+            }
+            for child in map.values() {
+                walk_playlist(child, seen, ids, continuation);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                walk_playlist(item, seen, ids, continuation);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_continuation_token(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if let Some(token) = map
+                .get("continuationCommand")
+                .and_then(|c| c.get("token"))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                return Some(token.to_owned());
+            }
+            map.values().find_map(find_continuation_token)
+        }
+        Value::Array(items) => items.iter().find_map(find_continuation_token),
+        _ => None,
+    }
+}
+
+/// Pulls author name and total video count from `pageHeaderViewModel` metadata rows.
+fn playlist_header_stats(data: &Value) -> (Option<String>, Option<u64>) {
+    let mut texts = Vec::new();
+    if let Some(rows) = data.pointer(
+        "/header/pageHeaderRenderer/content/pageHeaderViewModel/metadata/contentMetadataViewModel/metadataRows",
+    ) {
+        collect_content_strings(rows, &mut texts);
+    }
+    let author = texts
+        .iter()
+        .find_map(|t| t.strip_prefix("by ").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| text(data, "/header/playlistHeaderRenderer/ownerText/runs/0/text"));
+    let count = texts.iter().find_map(|t| parse_video_count(t)).or_else(|| {
+        text(
+            data,
+            "/header/playlistHeaderRenderer/numVideosText/runs/0/text",
+        )
+        .and_then(|t| t.replace(',', "").parse().ok())
+    });
+    (author, count)
+}
+
+fn collect_content_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(s) = map.get("content").and_then(Value::as_str) {
+                out.push(s.to_owned());
+            }
+            for child in map.values() {
+                collect_content_strings(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_content_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_video_count(text: &str) -> Option<u64> {
+    let number = text
+        .strip_suffix(" videos")
+        .or_else(|| text.strip_suffix(" video"))?;
+    number.trim().replace(',', "").parse().ok()
 }
 
 fn read_media(response: &Value, id: &str, ua: &str) -> Media {
@@ -218,6 +522,7 @@ fn read_media(response: &Value, id: &str, ua: &str) -> Media {
         .flat_map(|key| streaming[key].as_array().into_iter().flatten())
         .filter_map(|format| read_format(format, ua))
         .collect();
+    let subtitles = read_subtitles(response, ua);
     Media {
         platform: Platform::YouTube,
         kind: MediaKind::Video,
@@ -230,8 +535,72 @@ fn read_media(response: &Value, id: &str, ua: &str) -> Media {
             .and_then(|list| list.last())
             .and_then(|t| text(t, "/url")),
         duration: number(response, "/videoDetails/lengthSeconds").map(|n| n as f64),
+        index: None,
         formats,
+        subtitles,
     }
+}
+
+fn read_subtitles(response: &Value, ua: &str) -> Vec<Subtitle> {
+    let Some(tracks) = response
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    tracks
+        .iter()
+        .filter_map(|track| {
+            let lang = text(track, "/languageCode")?;
+            let url = subtitle_vtt_url(&text(track, "/baseUrl")?)?;
+            let auto = track["kind"].as_str() == Some("asr")
+                || text(track, "/vssId").is_some_and(|v| v.starts_with("a."));
+            let name = text(track, "/name/simpleText").or_else(|| {
+                let joined: String = track
+                    .pointer("/name/runs")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|r| r["text"].as_str())
+                    .collect();
+                (!joined.is_empty()).then_some(joined)
+            });
+            Some(Subtitle {
+                lang,
+                name,
+                url,
+                auto,
+                headers: vec![("User-Agent".into(), ua.into())],
+            })
+        })
+        .collect()
+}
+
+/// Validates a YouTube caption URL and forces `fmt=vtt` so Android's `fmt=srv3` XML
+/// is always requested as standard WebVTT instead.
+fn subtitle_vtt_url(raw: &str) -> Option<String> {
+    let mut parsed = Url::parse(raw).ok()?;
+    let host = parsed.host_str()?;
+    if parsed.scheme() != "https"
+        || (host != "youtube.com" && !host.ends_with(".youtube.com"))
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "fmt")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    {
+        let mut query = parsed.query_pairs_mut();
+        query.clear();
+        for (k, v) in pairs {
+            query.append_pair(&k, &v);
+        }
+        query.append_pair("fmt", "vtt");
+    }
+    Some(parsed.into())
 }
 
 /// Never forward signed media requests outside YouTube's media hosts.
@@ -365,6 +734,77 @@ mod tests {
         ] {
             assert!(video_id(&Url::parse(url).unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn detects_playlist_links_and_extracts_items_and_continuation() {
+        assert_eq!(
+            playlist_id(&Url::parse("https://www.youtube.com/playlist?list=PLabc_123").unwrap())
+                .as_deref(),
+            Some("PLabc_123")
+        );
+        assert!(
+            playlist_id(
+                &Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL1").unwrap()
+            )
+            .is_none()
+        );
+
+        let browse = json!({
+            "header": {"pageHeaderRenderer": {"content": {"pageHeaderViewModel": {
+                "metadata": {"contentMetadataViewModel": {"metadataRows": [
+                    {"metadataParts": [{"text": {"content": "by Lex Fridman"}}, {"text": {"content": "1,234 videos"}}]}
+                ]}}
+            }}}},
+            "contents": [
+                {"lockupViewModel": {"contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": "0VH1Lim8gL8"}},
+                {"playlistVideoRenderer": {"videoId": "O5xeyoRL95U"}},
+                {"lockupViewModel": {"contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentId": "0VH1Lim8gL8"}},
+                {"continuationItemViewModel": {"command": {"continuationCommand": {"token": "NEXT_PAGE"}}}}
+            ]
+        });
+        let mut seen = HashSet::new();
+        let (ids, cont) = collect_playlist_items(&browse, &mut seen);
+        assert_eq!(ids, ["0VH1Lim8gL8", "O5xeyoRL95U"]);
+        assert_eq!(cont.as_deref(), Some("NEXT_PAGE"));
+        let (author, count) = playlist_header_stats(&browse);
+        assert_eq!(author.as_deref(), Some("Lex Fridman"));
+        assert_eq!(count, Some(1234));
+    }
+
+    #[test]
+    fn reads_caption_tracks_and_forces_vtt_format() {
+        let response = json!({
+            "captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
+                {
+                    "baseUrl": "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=en&fmt=srv3",
+                    "name": {"runs": [{"text": "English"}]},
+                    "vssId": ".en",
+                    "languageCode": "en"
+                },
+                {
+                    "baseUrl": "https://www.youtube.com/api/timedtext?v=jNQXAC9IVRw&lang=es",
+                    "name": {"simpleText": "Spanish (auto-generated)"},
+                    "vssId": "a.es",
+                    "kind": "asr",
+                    "languageCode": "es"
+                },
+                {
+                    "baseUrl": "https://evil.example/api/timedtext?v=1",
+                    "languageCode": "fr"
+                }
+            ]}}
+        });
+        let subs = read_subtitles(&response, "test-ua");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0].lang, "en");
+        assert!(!subs[0].auto);
+        assert_eq!(subs[0].name.as_deref(), Some("English"));
+        assert!(subs[0].url.contains("fmt=vtt"));
+        assert!(!subs[0].url.contains("fmt=srv3"));
+        assert_eq!(subs[1].lang, "es");
+        assert!(subs[1].auto);
+        assert!(subs[1].url.contains("fmt=vtt"));
     }
 
     #[test]

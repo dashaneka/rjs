@@ -108,7 +108,9 @@ pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> R
         author: None,
         thumbnail: meta(html, "og:image"),
         duration: duration.map(|s| s as f64),
+        index: None,
         formats: with_referer(formats, &home),
+        subtitles: Vec::new(),
     }])
 }
 

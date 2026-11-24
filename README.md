@@ -8,7 +8,7 @@ rjs "https://www.tiktok.com/@scout2015/video/6718335390845095173"
 
 ## What it can grab
 
-- **YouTube**: individual public videos and Shorts, including `youtu.be` and embedded links; available qualities and separate video/audio streams
+- **YouTube**: public videos, Shorts, playlists (`-l N`), and WebVTT subtitles (`--subs`), including `youtu.be` and embedded links; available qualities and separate video/audio streams
 - **X**: videos, GIFs, photos
 - **TikTok**: videos, photo slideshows, profile pictures, whole profiles
 - **Instagram**: posts, reels, carousels (stories and highlights need your login)
@@ -45,7 +45,7 @@ Its extractor is native Rust and uses a watch-page visitor session plus the
 VisionOS player API, with Android as a fallback for unsupported videos. It reads
 direct streams and HLS qualities, including separate audio languages; the default
 audio track wins over alternate dubs, which you can select by their own IDs.
-No yt-dlp, JavaScript runtime, or extraction service is used. Playlists, channels, live
+No yt-dlp, JavaScript runtime, or extraction service is used. Channels, live
 streams, protected/signature-cipher URLs, and SABR-only streams aren't supported
 yet. YouTube may refuse some videos or connections; available quality varies.
 An `--info` result doesn't guarantee a complete download: YouTube's CDN can
@@ -59,6 +59,8 @@ Existing files are skipped: use `--force` to replace an earlier lower-quality fi
 ```bash
 rjs "<link>"                          # download a post
 rjs "https://youtu.be/jNQXAC9IVRw"      # a YouTube video
+rjs -t --subs "https://youtu.be/jNQXAC9IVRw" # title filename + English .vtt subtitles
+rjs -l 5 "https://www.youtube.com/playlist?list=..." # first 5 videos of a playlist
 rjs -i "<link>"                       # just show what's there
 rjs --choose "<link>"                 # choose video/audio interactively
 rjs --audio "<link>"                  # best separate audio only

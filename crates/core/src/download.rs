@@ -8,7 +8,7 @@ use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, HeaderName, Hea
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
-use crate::{Client, Error, Format, Media, Protocol, Result, Selection};
+use crate::{Client, Error, Format, Media, Protocol, Result, Selection, Subtitle};
 
 pub(crate) mod hls;
 
@@ -24,6 +24,8 @@ pub struct DownloadOptions {
     pub format: Option<String>,
     /// Leave files that already exist alone instead of downloading them again.
     pub skip_existing: bool,
+    /// Name saved files using the post/video title when available.
+    pub use_title: bool,
 }
 
 impl Default for DownloadOptions {
@@ -32,6 +34,7 @@ impl Default for DownloadOptions {
             connections: 8,
             format: None,
             skip_existing: true,
+            use_title: false,
         }
     }
 }
@@ -78,10 +81,13 @@ pub async fn download_media(
     progress.selected(match selection {
         Selection::Single(format) | Selection::Merge { video: format, .. } => format,
     });
-    let dest = dir.join(media.file_name(match selection {
-        Selection::Single(format) => &format.ext,
-        Selection::Merge { video, audio } => merged_ext(video, audio),
-    }));
+    let dest = dir.join(media.file_name_with_title(
+        match selection {
+            Selection::Single(format) => &format.ext,
+            Selection::Merge { video, audio } => merged_ext(video, audio),
+        },
+        options.use_title,
+    ));
     if options.skip_existing {
         // HLS downloads end up as `.ts` files when ffmpeg isn't installed.
         let mut candidates = vec![dest.clone()];
@@ -134,6 +140,55 @@ pub async fn download_media(
     };
     Ok(Saved {
         path,
+        skipped: false,
+    })
+}
+
+/// Downloads a WebVTT subtitle file next to `media_path` as `<stem>.<lang>.vtt`.
+pub async fn download_subtitle(
+    client: &Client,
+    subtitle: &Subtitle,
+    media_path: &Path,
+    skip_existing: bool,
+) -> Result<Saved> {
+    let lang: String = subtitle
+        .lang
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    let lang = if lang.is_empty() { "sub" } else { &lang };
+    let stem = media_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video");
+    let dest = media_path.with_file_name(format!("{stem}.{lang}.vtt"));
+    if skip_existing && fs::try_exists(&dest).await? {
+        return Ok(Saved {
+            path: dest,
+            skipped: true,
+        });
+    }
+
+    let headers = header_map(&subtitle.headers);
+    let resp = send_with_retry(|| {
+        client
+            .http_for(&subtitle.url)
+            .get(&subtitle.url)
+            .headers(headers.clone())
+            .send()
+    })
+    .await?;
+    let bytes = resp.bytes().await?;
+    if bytes.is_empty() {
+        return Err(Error::Stream("subtitle file was empty".into()));
+    }
+    let part = part_path(&dest, "part");
+    fs::write(&part, &bytes).await?;
+    fs::rename(&part, &dest).await?;
+    Ok(Saved {
+        path: dest,
         skipped: false,
     })
 }
@@ -588,7 +643,9 @@ mod tests {
             author: None,
             thumbnail: None,
             duration: None,
+            index: None,
             formats: vec![high, low],
+            subtitles: Vec::new(),
         }
     }
 
@@ -782,7 +839,9 @@ mod tests {
             author: None,
             thumbnail: None,
             duration: None,
+            index: None,
             formats: vec![audio],
+            subtitles: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!(
             "rjs-skip-ts-{}",

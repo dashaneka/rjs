@@ -211,7 +211,7 @@ async fn stories(client: &Client, which: Stories) -> Result<Vec<Media>> {
             if only.as_ref().is_some_and(|want| *want != pk) {
                 return None;
             }
-            node_media(item, pk, title.clone(), author.clone())
+            node_media(item, pk, title.clone(), author.clone(), None)
         })
         .collect();
     if media.is_empty() && only.is_some() {
@@ -347,7 +347,13 @@ fn parse_api_item(item: &Value, code: &str) -> Vec<Media> {
             } else {
                 code.to_owned()
             };
-            node_media(node, id, title.clone(), author.clone())
+            node_media(
+                node,
+                id,
+                title.clone(),
+                author.clone(),
+                many.then_some(i + 1),
+            )
         })
         .collect()
 }
@@ -358,6 +364,7 @@ fn node_media(
     id: String,
     title: Option<String>,
     author: Option<String>,
+    index: Option<usize>,
 ) -> Option<Media> {
     let videos = node["video_versions"].as_array().filter(|v| !v.is_empty());
     let mut seen = HashSet::new();
@@ -396,7 +403,9 @@ fn node_media(
         author,
         thumbnail: text(node, "/image_versions2/candidates/0/url"),
         duration: node["video_duration"].as_f64(),
+        index,
         formats,
+        subtitles: Vec::new(),
     })
 }
 
@@ -519,7 +528,9 @@ fn parse_graphql_post(post: &Value, code: &str) -> Vec<Media> {
                 author: text(post, "/owner/username"),
                 thumbnail: text(node, "/display_url"),
                 duration: node["video_duration"].as_f64(),
+                index: many.then_some(i + 1),
                 formats: vec![format],
+                subtitles: Vec::new(),
             })
         })
         .collect()

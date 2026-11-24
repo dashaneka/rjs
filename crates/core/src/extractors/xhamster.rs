@@ -66,7 +66,9 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         author: text(video, "/author/name"),
         thumbnail: text(video, "/thumbURL"),
         duration: number(video, "/duration").map(|s| s as f64),
+        index: None,
         formats: with_referer(formats, &referer),
+        subtitles: Vec::new(),
     }])
 }
 

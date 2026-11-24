@@ -343,7 +343,9 @@ async fn pin_media(client: &Client, pin: &Value) -> Result<Vec<Media>> {
             author: author.clone(),
             thumbnail: thumbnail.clone(),
             duration,
+            index: (count > 1).then_some(i + 1),
             formats,
+            subtitles: Vec::new(),
         })
         .collect())
 }
@@ -614,7 +616,9 @@ fn avatar_media(user: &Value) -> Option<Media> {
         author: text(user, "/username"),
         thumbnail: None,
         duration: None,
+        index: None,
         formats: vec![Format::image("avatar", url)],
+        subtitles: Vec::new(),
     })
 }
 

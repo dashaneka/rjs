@@ -104,7 +104,9 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         author: None,
         thumbnail: meta(html, "og:image"),
         duration: None,
+        index: None,
         formats: with_referer(formats, &page_url),
+        subtitles: Vec::new(),
     }])
 }
 
