@@ -1243,6 +1243,7 @@ dependencies = [
  "console",
  "indicatif",
  "rjs-core",
+ "serde_json",
  "tokio",
 ]
 

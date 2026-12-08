@@ -49,7 +49,10 @@ fn rail() -> StyledObject<&'static str> {
 pub struct Spinner(ProgressBar);
 
 impl Spinner {
-    pub fn new(message: &str) -> Self {
+    pub fn new(message: &str, quiet: bool) -> Self {
+        if quiet {
+            return Self(ProgressBar::hidden());
+        }
         let bar = ProgressBar::new_spinner();
         bar.set_draw_target(ProgressDrawTarget::stderr());
         bar.set_style(
@@ -178,7 +181,7 @@ pub fn skipped(label: &str, path: &Path) {
 }
 
 pub fn item_failed(label: &str, error: &Error) {
-    println!(
+    eprintln!(
         "  {} {:<LABEL$} {}",
         style("✗").red().bold(),
         label,
@@ -192,11 +195,11 @@ pub fn failed(link: &str, error: &Error) {
         Error::Cookies(_) => style("Cookie jar mishap").red().bold().to_string(),
         _ => style("Hit a snag").red().bold().to_string(),
     };
-    println!();
-    println!("  {} {}", style("✗").red().bold(), heading);
-    println!("    {}", message(error));
+    eprintln!();
+    eprintln!("  {} {}", style("✗").red().bold(), heading);
+    eprintln!("    {}", message(error));
     if !link.is_empty() {
-        println!("    {}", style(truncate_str(link, width() - 5, "…")).dim());
+        eprintln!("    {}", style(truncate_str(link, width() - 5, "…")).dim());
     }
 }
 
@@ -565,6 +568,7 @@ pub fn hint(text: &str) {
 /// Progress bar for one file; stays invisible until the download actually starts.
 pub struct Bar {
     bar: ProgressBar,
+    quiet: bool,
     format: Mutex<Option<Format>>,
     segmented: AtomicBool,
     segment_bytes: Arc<AtomicU64>,
@@ -572,11 +576,12 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn new(label: &str) -> Self {
+    pub fn new(label: &str, quiet: bool) -> Self {
         let bar = ProgressBar::hidden();
         bar.set_prefix(label.to_owned());
         Self {
             bar,
+            quiet,
             format: Mutex::new(None),
             segmented: AtomicBool::new(false),
             segment_bytes: Arc::new(AtomicU64::new(0)),
@@ -804,20 +809,32 @@ impl Progress for Bar {
     }
 
     fn note(&self, message: &str) {
+        if self.quiet {
+            return;
+        }
         self.clear();
         self.bar.set_draw_target(ProgressDrawTarget::hidden());
         super::ui::note(message);
     }
 
     fn start(&self, part: &str, total: Option<u64>, already: u64) {
+        if self.quiet {
+            return;
+        }
         self.start_with_target(part, total, already, ProgressDrawTarget::stderr());
     }
 
     fn start_segments(&self, part: &str, total_segments: u64) {
+        if self.quiet {
+            return;
+        }
         self.start_segments_with_target(part, total_segments, ProgressDrawTarget::stderr());
     }
 
     fn advance(&self, bytes: u64) {
+        if self.quiet {
+            return;
+        }
         if self.segmented.load(Ordering::Relaxed) {
             self.segment_bytes.fetch_add(bytes, Ordering::Relaxed);
         } else {
@@ -826,11 +843,17 @@ impl Progress for Bar {
     }
 
     fn advance_segment(&self, bytes: u64) {
+        if self.quiet {
+            return;
+        }
         self.segment_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.bar.inc(1);
     }
 
     fn phase(&self, message: &str) {
+        if self.quiet {
+            return;
+        }
         self.phase_with_target(message, ProgressDrawTarget::stderr());
     }
 }
@@ -975,7 +998,7 @@ mod tests {
     fn fallback_clears_old_frame_and_renders_new_size_and_percentage() {
         let terminal = RecordingTerminal::default();
         let target = || ProgressDrawTarget::term_like(Box::new(terminal.clone()));
-        let bar = Bar::new("video");
+        let bar = Bar::new("video", false);
         bar.start_with_target("video", Some(41_777_368), 0, target());
         bar.advance(49_152);
         bar.bar.force_draw();
@@ -1007,7 +1030,7 @@ mod tests {
     fn hls_segments_show_percentage_remaining_and_eta() {
         let terminal = RecordingTerminal::default();
         let target = || ProgressDrawTarget::term_like(Box::new(terminal.clone()));
-        let bar = Bar::new("video");
+        let bar = Bar::new("video", false);
         bar.start_segments_with_target("video", 10, target());
         bar.advance_segment(1_000_000);
         bar.advance_segment(1_000_000);

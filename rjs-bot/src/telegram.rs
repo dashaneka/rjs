@@ -234,7 +234,7 @@ pub(crate) mod tests {
         });
         (
             Telegram {
-                http: reqwest::Client::new(),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
                 base: format!("http://{addr}/botTEST"),
             },
             server,
@@ -300,7 +300,7 @@ pub(crate) mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let api = Telegram {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             base: format!("http://{addr}/botSECRET_TOKEN"),
         };
         let error = api.check().await.unwrap_err();
