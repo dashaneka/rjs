@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use console::{Style, StyledObject, Term, style, truncate_str};
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rjs_core::{Error, Format, Media, MediaKind, Platform, Profile, Progress, Selection};
 
 /// Width of the item label column, e.g. `video 12`.
@@ -158,35 +158,57 @@ fn caption(text: Option<&str>) {
 }
 
 /// `label` is what the row is about, e.g. `video 3/4` or `avatar`.
-pub fn saved(label: &str, format: Option<&Format>, bytes: u64, path: &Path) {
+pub fn saved_line(label: &str, format: Option<&Format>, bytes: u64, path: &Path) -> String {
     let dims = format.and_then(dimensions).unwrap_or_default();
-    println!(
+    format!(
         "  {} {:<LABEL$} {:<11} {:>9}   {}",
         style("✓").green().bold(),
         label,
         style(dims).dim(),
         size(bytes),
         pretty_path(path),
-    );
+    )
 }
 
-pub fn skipped(label: &str, path: &Path) {
-    println!(
+pub fn saved(label: &str, format: Option<&Format>, bytes: u64, path: &Path) {
+    println!("{}", saved_line(label, format, bytes, path));
+}
+
+pub fn skipped_line(label: &str, path: &Path) -> String {
+    format!(
         "  {} {:<LABEL$} {:<21}   {}",
         style("•").dim(),
         style(label).dim(),
         style("already in the bag").dim(),
         pretty_path(path),
-    );
+    )
 }
 
-pub fn item_failed(label: &str, error: &Error) {
-    eprintln!(
+pub fn skipped_archive_line(label: &str, key: &str) -> String {
+    format!(
+        "  {} {:<LABEL$} {:<21}   {}",
+        style("•").dim(),
+        style(label).dim(),
+        style("in archive").dim(),
+        style(key).dim(),
+    )
+}
+
+pub fn skipped(label: &str, path: &Path) {
+    println!("{}", skipped_line(label, path));
+}
+
+pub fn item_failed_line(label: &str, error: &Error) -> String {
+    format!(
         "  {} {:<LABEL$} {}",
         style("✗").red().bold(),
         label,
         style(message(error)).red()
-    );
+    )
+}
+
+pub fn item_failed(label: &str, error: &Error) {
+    eprintln!("{}", item_failed_line(label, error));
 }
 
 pub fn failed(link: &str, error: &Error) {
@@ -569,6 +591,7 @@ pub fn hint(text: &str) {
 pub struct Bar {
     bar: ProgressBar,
     quiet: bool,
+    managed: bool,
     format: Mutex<Option<Format>>,
     segmented: AtomicBool,
     segment_bytes: Arc<AtomicU64>,
@@ -577,11 +600,19 @@ pub struct Bar {
 
 impl Bar {
     pub fn new(label: &str, quiet: bool) -> Self {
-        let bar = ProgressBar::hidden();
+        Self::in_multi(None, label, quiet)
+    }
+
+    pub fn in_multi(multi: Option<&MultiProgress>, label: &str, quiet: bool) -> Self {
+        let (bar, managed) = match multi {
+            Some(mp) if !quiet => (mp.add(ProgressBar::new_spinner()), true),
+            _ => (ProgressBar::hidden(), false),
+        };
         bar.set_prefix(label.to_owned());
         Self {
             bar,
             quiet,
+            managed,
             format: Mutex::new(None),
             segmented: AtomicBool::new(false),
             segment_bytes: Arc::new(AtomicU64::new(0)),
@@ -608,6 +639,10 @@ impl Bar {
     }
 
     fn reset_hidden(&self) {
+        if self.managed {
+            self.bar.reset();
+            return;
+        }
         // Clear the old terminal line before disconnecting its draw target.
         // Configure the replacement while hidden, so reset cannot briefly draw
         // the previous format's size, position, or speed on the new line.
@@ -680,7 +715,9 @@ impl Bar {
         bar.set_message(self.part_tag(part));
         bar.set_position(already);
         bar.reset_eta();
-        bar.set_draw_target(target);
+        if !self.managed {
+            bar.set_draw_target(target);
+        }
         bar.force_draw();
         bar.enable_steady_tick(Duration::from_millis(100));
     }
@@ -755,7 +792,9 @@ impl Bar {
         bar.set_message(self.part_tag(part));
         bar.set_position(0);
         bar.reset_eta();
-        bar.set_draw_target(target);
+        if !self.managed {
+            bar.set_draw_target(target);
+        }
         bar.force_draw();
         bar.enable_steady_tick(Duration::from_millis(100));
     }
@@ -771,7 +810,9 @@ impl Bar {
                 .tick_chars(TICK_CHARS),
         );
         bar.set_message(style(message).dim().to_string());
-        bar.set_draw_target(target);
+        if !self.managed {
+            bar.set_draw_target(target);
+        }
         bar.force_draw();
         bar.enable_steady_tick(Duration::from_millis(80));
     }
@@ -812,9 +853,11 @@ impl Progress for Bar {
         if self.quiet {
             return;
         }
-        self.clear();
-        self.bar.set_draw_target(ProgressDrawTarget::hidden());
-        super::ui::note(message);
+        if !self.managed {
+            self.clear();
+            self.bar.set_draw_target(ProgressDrawTarget::hidden());
+            super::ui::note(message);
+        }
     }
 
     fn start(&self, part: &str, total: Option<u64>, already: u64) {

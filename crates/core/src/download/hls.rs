@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt, KeyIvInit};
+use futures_util::future::try_join_all;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::Url;
 use reqwest::header::{HeaderMap, RANGE};
@@ -65,16 +66,25 @@ pub(super) async fn download(
         return Err(Error::Stream("the video's playlist is empty".into()));
     }
 
-    let mut keys = HashMap::new();
-    for key in playlist.segments.iter().filter_map(|s| s.key.as_ref()) {
-        if !keys.contains_key(&key.url) {
-            let bytes = fetch_bytes(client, &key.url, None, &headers).await?;
-            let key_bytes: [u8; 16] = bytes
-                .try_into()
-                .map_err(|_| Error::Stream("the video's decryption key is invalid".into()))?;
-            keys.insert(key.url.clone(), key_bytes);
-        }
-    }
+    let unique_key_urls: Vec<Url> = {
+        let mut seen = HashSet::new();
+        playlist
+            .segments
+            .iter()
+            .filter_map(|s| s.key.as_ref().map(|k| k.url.clone()))
+            .filter(|u| seen.insert(u.clone()))
+            .collect()
+    };
+    let headers_ref = &headers;
+    let fetched_keys = try_join_all(unique_key_urls.iter().map(|url| async move {
+        let bytes = fetch_bytes(client, url, None, headers_ref).await?;
+        let key_bytes: [u8; 16] = bytes
+            .try_into()
+            .map_err(|_| Error::Stream("the video's decryption key is invalid".into()))?;
+        Ok::<_, Error>((url.clone(), key_bytes))
+    }))
+    .await?;
+    let keys: HashMap<Url, [u8; 16]> = fetched_keys.into_iter().collect();
 
     progress.start_segments(label, playlist.segments.len() as u64);
     let part = part_path(dest, "part");
@@ -128,21 +138,35 @@ pub(super) async fn download(
 }
 
 async fn fetch_playlist(client: &Client, url: &str, headers: &HeaderMap) -> Result<(Url, String)> {
-    let resp = client
-        .http_for(url)
-        .get(url)
-        .headers(headers.clone())
-        .send()
-        .await?
-        .error_for_status()?;
-    let base = resp.url().clone();
-    let text = resp.text().await?;
-    if !text.trim_start().starts_with("#EXTM3U") {
-        return Err(Error::Stream(
-            "the video's playlist couldn't be read".into(),
-        ));
+    let mut failures: u32 = 0;
+    loop {
+        let result: Result<(Url, String)> = async {
+            let resp = client
+                .http_for(url)
+                .get(url)
+                .headers(headers.clone())
+                .send()
+                .await?
+                .error_for_status()?;
+            let base = resp.url().clone();
+            let text = resp.text().await?;
+            if !text.trim_start().starts_with("#EXTM3U") {
+                return Err(Error::Stream(
+                    "the video's playlist couldn't be read".into(),
+                ));
+            }
+            Ok((base, text))
+        }
+        .await;
+        match result {
+            Ok(ok) => return Ok(ok),
+            Err(e) if !e.is_retryable() || failures >= 2 => return Err(e),
+            Err(_) => {
+                failures += 1;
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(failures))).await;
+            }
+        }
     }
-    Ok((base, text))
 }
 
 async fn fetch_segment(

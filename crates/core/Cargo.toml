@@ -12,7 +12,7 @@ cbc = "0.2.1"
 futures-util = "0.3.34"
 pbkdf2 = "0.13.0"
 regex = { package = "regex-lite", version = "0.1" }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "cookies", "json", "stream", "gzip", "form", "query"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "cookies", "json", "stream", "gzip", "brotli", "deflate", "form", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
 rusqlite = { version = "0.40.2", features = ["bundled"] }

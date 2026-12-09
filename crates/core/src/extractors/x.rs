@@ -21,13 +21,36 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
         .ok_or_else(|| fail(Platform::X, "couldn't find the post ID in this link"))?;
 
-    let resp = client
-        .http
-        .get(API)
-        .query(&[("id", id), ("token", &token()), ("lang", "en")])
-        .header(USER_AGENT, "Googlebot")
-        .send()
-        .await?;
+    let mut resp = None;
+    for attempt in 0..3u32 {
+        let result = client
+            .http
+            .get(API)
+            .query(&[("id", id), ("token", &token()), ("lang", "en")])
+            .header(USER_AGENT, "Googlebot")
+            .send()
+            .await;
+        match result {
+            Ok(r) if r.status().is_server_error() && attempt < 2 => {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    200 * u64::from(attempt + 1),
+                ))
+                .await;
+            }
+            Ok(r) => {
+                resp = Some(r);
+                break;
+            }
+            Err(e) if attempt < 2 && (e.is_timeout() || e.is_connect()) => {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    200 * u64::from(attempt + 1),
+                ))
+                .await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let resp = resp.expect("retry loop always yields a response or returns");
     if resp.status() == StatusCode::NOT_FOUND {
         return Err(fail(
             Platform::X,

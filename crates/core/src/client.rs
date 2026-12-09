@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -18,6 +18,7 @@ pub struct Client {
     /// Same as `http` but never says which site it's connecting to; see [`hidden_name`].
     hidden: reqwest::Client,
     jar: Arc<Jar>,
+    youtube_visitor: Arc<RwLock<Option<String>>>,
 }
 
 /// HTTP configuration shared by extractors and downloads.
@@ -96,7 +97,10 @@ impl Client {
                 .default_headers(headers.clone())
                 .cookie_provider(jar.clone())
                 .connect_timeout(settings.connect_timeout)
-                .read_timeout(settings.read_timeout);
+                .read_timeout(settings.read_timeout)
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(32)
+                .pool_idle_timeout(Duration::from_secs(90));
             // Loopback fixtures must not depend on a runner's proxy environment.
             // Explicit proxies configured below still work in proxy-specific tests.
             #[cfg(test)]
@@ -112,7 +116,12 @@ impl Client {
         let hidden = builder()
             .tls_backend_preconfigured(hidden_name::tls_config()?)
             .build()?;
-        Ok(Self { http, hidden, jar })
+        Ok(Self {
+            http,
+            hidden,
+            jar,
+            youtube_visitor: Arc::new(RwLock::new(None)),
+        })
     }
 
     /// The client to reach `url` with: sites that networks block by name get one
@@ -217,6 +226,19 @@ impl Client {
             .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
             .map(str::to_owned)
     }
+
+    pub(crate) fn youtube_visitor(&self) -> Option<String> {
+        self.youtube_visitor
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub(crate) fn set_youtube_visitor(&self, visitor: String) {
+        if let Ok(mut guard) = self.youtube_visitor.write() {
+            *guard = Some(visitor);
+        }
+    }
 }
 
 /// Some networks block sites by reading the name a client sends in plain text
@@ -262,6 +284,7 @@ mod hidden_name {
             .with_custom_certificate_verifier(Arc::new(OperatorNames(verifier)))
             .with_no_client_auth();
         config.enable_sni = false;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(config)
     }
 

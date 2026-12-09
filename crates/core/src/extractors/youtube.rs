@@ -4,6 +4,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::future::join_all;
 use regex::Regex;
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -15,41 +16,50 @@ use crate::{Client, Error, Format, Media, MediaKind, Platform, Profile, Result, 
 
 const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player";
 const BROWSE: &str = "https://www.youtube.com/youtubei/v1/browse";
+const SW_JS_DATA: &str = "https://www.youtube.com/sw.js_data";
 const ORIGIN: &str = "https://www.youtube.com";
+const PLAYLIST_BATCH: usize = 4;
 // VisionOS exposes ordinary URLs without a JS challenge. Android is still
 // useful for videos (including made-for-kids videos) that VisionOS refuses.
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const WEB_CLIENT_VERSION: &str = "2.20250101.00.00";
 
 pub(super) fn is_profile(url: &Url) -> bool {
-    playlist_id(url).is_some()
+    playlist_id(url).is_some() || is_channel_url(url)
 }
 
 pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
     let id = video_id(url).ok_or_else(|| {
         fail(
             Platform::YouTube,
-            "send a YouTube video, Shorts, or playlist link; channels aren't supported yet",
+            "send a YouTube video, Shorts, playlist, or channel link",
         )
     })?;
     extract_video(client, &id, None).await
 }
 
 pub(super) async fn profile(client: &Client, url: &Url) -> Result<Profile> {
-    let list_id = playlist_id(url).ok_or_else(|| {
-        fail(
+    let (list_id, channel_name, visitor) = if let Some(id) = playlist_id(url) {
+        let visitor = ensure_visitor(client, None).await;
+        (id, None, visitor)
+    } else if is_channel_url(url) {
+        let (channel_id, name, page_visitor) = resolve_channel(client, url).await?;
+        let uploads = format!("UU{}", &channel_id[2..]);
+        let visitor = match page_visitor {
+            Some(v) => {
+                client.set_youtube_visitor(v.clone());
+                Some(v)
+            }
+            None => ensure_visitor(client, None).await,
+        };
+        (uploads, name, visitor)
+    } else {
+        return Err(fail(
             Platform::YouTube,
-            "couldn't find the playlist ID in this link",
-        )
-    })?;
-    // Seed session cookies and visitor data once so every video in the playlist can reuse them.
-    let page = client
-        .page(&format!(
-            "https://www.youtube.com/playlist?list={list_id}&hl=en"
-        ))
-        .await
-        .ok();
-    let visitor = page.as_ref().and_then(|p| visitor_data(&p.html));
+            "couldn't find a playlist or channel in this link",
+        ));
+    };
+
     let data = browse(
         client,
         json!({
@@ -62,7 +72,8 @@ pub(super) async fn profile(client: &Client, url: &Url) -> Result<Profile> {
 
     let mut seen = HashSet::new();
     let (ids, continuation) = collect_playlist_items(&data, &mut seen);
-    let title = text(&data, "/metadata/playlistMetadataRenderer/title")
+    let title = channel_name
+        .or_else(|| text(&data, "/metadata/playlistMetadataRenderer/title"))
         .or_else(|| text(&data, "/header/pageHeaderRenderer/pageTitle"))
         .or_else(|| text(&data, "/header/playlistHeaderRenderer/title/simpleText"));
     let bio = text(&data, "/metadata/playlistMetadataRenderer/description").or_else(|| {
@@ -76,7 +87,7 @@ pub(super) async fn profile(client: &Client, url: &Url) -> Result<Profile> {
     if title.is_none() && ids.is_empty() {
         return Err(fail(
             Platform::YouTube,
-            "playlist not found (it may be private, deleted, or an auto-generated Mix)",
+            "playlist or channel not found (it may be private, deleted, or an auto-generated Mix)",
         ));
     }
 
@@ -98,7 +109,7 @@ pub(super) async fn profile(client: &Client, url: &Url) -> Result<Profile> {
     })
 }
 
-/// Walks a YouTube playlist one video at a time so `--limit N` only resolves N videos.
+/// Walks a YouTube playlist or channel in small parallel batches for fast throughput.
 pub(crate) struct Pager {
     pending: VecDeque<String>,
     continuation: Option<String>,
@@ -109,12 +120,26 @@ pub(crate) struct Pager {
 impl Pager {
     pub(crate) async fn next(&mut self, client: &Client) -> Result<Option<Vec<Media>>> {
         loop {
-            if let Some(id) = self.pending.pop_front() {
+            if !self.pending.is_empty() {
+                let mut batch_ids = Vec::with_capacity(PLAYLIST_BATCH);
+                while batch_ids.len() < PLAYLIST_BATCH
+                    && let Some(id) = self.pending.pop_front()
+                {
+                    batch_ids.push(id);
+                }
+                let visitor = self.visitor.as_deref();
+                let resolved = join_all(
+                    batch_ids
+                        .iter()
+                        .map(|id| extract_video(client, id, visitor)),
+                )
+                .await;
+                let mut items = Vec::new();
                 // One unavailable or private video shouldn't abort the rest of the playlist.
-                return match extract_video(client, &id, self.visitor.as_deref()).await {
-                    Ok(media) => Ok(Some(media)),
-                    Err(_) => Ok(Some(Vec::new())),
-                };
+                for media in resolved.into_iter().flatten() {
+                    items.extend(media);
+                }
+                return Ok(Some(items));
             }
             let Some(token) = self.continuation.take() else {
                 return Ok(None);
@@ -136,6 +161,102 @@ impl Pager {
             self.pending.extend(ids);
         }
     }
+}
+
+/// Fetches a lightweight YouTube visitor ID (`sw.js_data`, ~2.6 KB) once per `Client`
+/// session, avoiding a ~900 KB watch-page HTML download on every video.
+async fn ensure_visitor(client: &Client, watch_fallback_id: Option<&str>) -> Option<String> {
+    if let Some(cached) = client.youtube_visitor() {
+        return Some(cached);
+    }
+    if let Ok(resp) = client.http.get(SW_JS_DATA).send().await
+        && let Ok(resp) = resp.error_for_status()
+        && let Ok(body) = resp.text().await
+        && let Some(visitor) = visitor_from_sw_data(&body)
+    {
+        client.set_youtube_visitor(visitor.clone());
+        return Some(visitor);
+    }
+    let id = watch_fallback_id?;
+    let watch = format!("https://www.youtube.com/watch?v={id}&hl=en");
+    let visitor = client
+        .page(&watch)
+        .await
+        .ok()
+        .and_then(|p| visitor_data(&p.html));
+    if let Some(v) = &visitor {
+        client.set_youtube_visitor(v.clone());
+    }
+    visitor
+}
+
+fn visitor_from_sw_data(raw: &str) -> Option<String> {
+    static PATTERN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r#""(Cgt[A-Za-z0-9_%-]{10,})""#).unwrap());
+    PATTERN
+        .captures(raw)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_owned())
+        .filter(|v| !v.contains(['\r', '\n']))
+}
+
+fn is_channel_url(url: &Url) -> bool {
+    let parts: Vec<_> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [first, ..] if first.starts_with('@') && first.len() > 1 => true,
+        ["channel", id, ..] if id.starts_with("UC") && id.len() == 24 => true,
+        ["c" | "user", name, ..] if !name.is_empty() => true,
+        _ => false,
+    }
+}
+
+async fn resolve_channel(
+    client: &Client,
+    url: &Url,
+) -> Result<(String, Option<String>, Option<String>)> {
+    let parts: Vec<_> = url
+        .path_segments()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let ["channel", id, ..] = parts.as_slice()
+        && id.starts_with("UC")
+        && id.len() == 24
+    {
+        return Ok(((*id).to_owned(), None, None));
+    }
+    let handle_hint = parts
+        .first()
+        .filter(|s| s.starts_with('@'))
+        .map(|s| (*s).to_owned());
+    let page = client.page(url.as_str()).await?;
+    let visitor = visitor_data(&page.html);
+    let channel_id = extract_channel_id(&page.html).ok_or_else(|| {
+        fail(
+            Platform::YouTube,
+            "couldn't find the channel ID on this page",
+        )
+    })?;
+    let name = super::meta(&page.html, "og:title")
+        .filter(|t| !t.is_empty() && t != "YouTube")
+        .or(handle_hint);
+    Ok((channel_id, name, visitor))
+}
+
+fn extract_channel_id(html: &str) -> Option<String> {
+    static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#""(?:externalId|channelId|browseId)"\s*:\s*"(UC[A-Za-z0-9_-]{22})""#).unwrap()
+    });
+    PATTERN
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_owned())
 }
 
 async fn browse(client: &Client, payload: Value, visitor: Option<&str>) -> Result<Value> {
@@ -177,18 +298,11 @@ async fn extract_video(
     id: &str,
     known_visitor: Option<&str>,
 ) -> Result<Vec<Media>> {
-    // Keep the watch-page cookies and visitor header in the same HTTP session.
-    // Without this header VisionOS can return LOGIN_REQUIRED for public videos.
+    // Reuse a cached lightweight visitor session; without this header VisionOS
+    // can return LOGIN_REQUIRED for public videos.
     let visitor = match known_visitor {
         Some(v) => Some(v.to_owned()),
-        None => {
-            let watch = format!("https://www.youtube.com/watch?v={id}&hl=en");
-            client
-                .page(&watch)
-                .await
-                .ok()
-                .and_then(|p| visitor_data(&p.html))
-        }
+        None => ensure_visitor(client, Some(id)).await,
     };
     let auth = sapisidhash_header(client);
     let mut last_status = None;
@@ -855,5 +969,30 @@ mod tests {
         let header = sapisidhash("secret", "https://www.youtube.com", 1_700_000_000);
         assert!(header.starts_with("SAPISIDHASH 1700000000_"));
         assert_eq!(header.len(), "SAPISIDHASH 1700000000_".len() + 40);
+    }
+
+    #[test]
+    fn detects_channel_urls_and_extracts_ids() {
+        for url in [
+            "https://www.youtube.com/@mkbhd",
+            "https://www.youtube.com/@mkbhd/videos",
+            "https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ",
+            "https://www.youtube.com/c/BlenderFoundation",
+            "https://www.youtube.com/user/marquesbrownlee",
+        ] {
+            assert!(is_channel_url(&Url::parse(url).unwrap()), "{url}");
+            assert!(is_profile(&Url::parse(url).unwrap()), "{url}");
+        }
+        assert!(!is_channel_url(
+            &Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap()
+        ));
+        assert_eq!(
+            extract_channel_id(r#"{"externalId":"UCBJycsmduvYEL83R_U4JriQ"}"#).as_deref(),
+            Some("UCBJycsmduvYEL83R_U4JriQ")
+        );
+        assert_eq!(
+            visitor_from_sw_data(r#")]}'\n[[["Cgtfc0NIUjRXMXFodyjsu-LYBjIK"]]]"#).as_deref(),
+            Some("Cgtfc0NIUjRXMXFodyjsu-LYBjIK")
+        );
     }
 }

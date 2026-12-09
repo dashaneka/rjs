@@ -28,7 +28,8 @@ pub use cancel::CancellationToken;
 pub use client::{Client, ClientBuilder};
 pub use cookies::Cookie;
 pub use download::{
-    DownloadOptions, NoProgress, Progress, Saved, download_media, download_subtitle,
+    ClipRange, DownloadOptions, NoProgress, Progress, Saved, download_media, download_subtitle,
+    embed_subtitles,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use media::{Format, Media, MediaKind, Protocol, Selection, Subtitle};

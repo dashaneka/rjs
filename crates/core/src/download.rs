@@ -1,22 +1,87 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::future::try_join_all;
 use reqwest::StatusCode;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue,
-    IF_MATCH, RANGE,
+    IF_MATCH, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE,
 };
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 
-use crate::{Client, Error, Format, Media, Protocol, Result, Selection, Subtitle};
+use crate::{Client, Error, Format, Media, MediaKind, Protocol, Result, Selection, Subtitle};
 
 pub(crate) mod hls;
 
 /// Pieces smaller than this aren't worth a separate connection.
 const MIN_PIECE: u64 = 1 << 20;
+/// Cap each range HTTP request so CDNs that throttle long transfers stay fast.
+const MAX_RANGE_CHUNK: u64 = 8 << 20;
 const RETRIES: u32 = 5;
+
+/// Optional time range for trimming a video or audio clip (`START-END` in seconds).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipRange {
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+}
+
+impl ClipRange {
+    /// Parses `START-END`, `START-`, or `-END` where timestamps may be `SS`, `MM:SS`,
+    /// or `HH:MM:SS` (with optional fractional seconds).
+    pub fn parse(spec: &str) -> std::result::Result<Self, String> {
+        let trimmed = spec.trim();
+        let (raw_start, raw_end) = trimmed.split_once('-').ok_or_else(|| {
+            format!("invalid clip range \"{spec}\"; expected START-END (e.g. 0:30-1:15)")
+        })?;
+        let start = if raw_start.trim().is_empty() {
+            None
+        } else {
+            Some(parse_timestamp(raw_start.trim())?)
+        };
+        let end = if raw_end.trim().is_empty() {
+            None
+        } else {
+            Some(parse_timestamp(raw_end.trim())?)
+        };
+        if start.is_none() && end.is_none() {
+            return Err("clip range must specify at least a start or end time".into());
+        }
+        if let (Some(s), Some(e)) = (start, end)
+            && e <= s
+        {
+            return Err(format!(
+                "clip end time must be after start time in \"{spec}\""
+            ));
+        }
+        Ok(Self { start, end })
+    }
+}
+
+fn parse_timestamp(raw: &str) -> std::result::Result<f64, String> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(format!("invalid timestamp \"{raw}\""));
+    }
+    let mut total = 0.0f64;
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
+        let val: f64 = part
+            .parse()
+            .map_err(|_| format!("invalid timestamp \"{raw}\""))?;
+        if !val.is_finite() || val < 0.0 || (!is_last && val.fract() != 0.0) {
+            return Err(format!("invalid timestamp \"{raw}\""));
+        }
+        if idx > 0 && val >= 60.0 {
+            return Err(format!("invalid timestamp \"{raw}\""));
+        }
+        total = total * 60.0 + val;
+    }
+    Ok(total)
+}
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -28,6 +93,16 @@ pub struct DownloadOptions {
     pub skip_existing: bool,
     /// Name saved files using the post/video title when available.
     pub use_title: bool,
+    /// Save audio only (downloads an audio stream when offered, or extracts via ffmpeg).
+    pub audio_only: bool,
+    /// Convert saved audio to high-quality `.mp3` via ffmpeg.
+    pub mp3: bool,
+    /// Prefer broadly compatible MP4 output (remuxing via ffmpeg when needed).
+    pub mp4: bool,
+    /// Trim the downloaded media to `START-END` via ffmpeg.
+    pub clip: Option<ClipRange>,
+    /// Embed title, author, and cover thumbnail metadata into the media file via ffmpeg.
+    pub embed_metadata: bool,
 }
 
 impl Default for DownloadOptions {
@@ -37,6 +112,11 @@ impl Default for DownloadOptions {
             format: None,
             skip_existing: true,
             use_title: false,
+            audio_only: false,
+            mp3: false,
+            mp4: false,
+            clip: None,
+            embed_metadata: false,
         }
     }
 }
@@ -71,6 +151,77 @@ pub trait Progress: Send + Sync {
 pub struct NoProgress;
 impl Progress for NoProgress {}
 
+/// Coordinates progress when video and audio streams download concurrently.
+struct MergeProgress<'a> {
+    inner: &'a dyn Progress,
+    state: Mutex<MergeState>,
+    bytes: AtomicU64,
+}
+
+#[derive(Default)]
+struct MergeState {
+    video_total: Option<u64>,
+    audio_total: Option<u64>,
+    video_already: u64,
+    audio_already: u64,
+    started: bool,
+}
+
+struct MergeStream<'a> {
+    shared: &'a MergeProgress<'a>,
+    is_audio: bool,
+}
+
+impl<'a> MergeProgress<'a> {
+    fn new(inner: &'a dyn Progress) -> Self {
+        Self {
+            inner,
+            state: Mutex::new(MergeState::default()),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn stream(&'a self, is_audio: bool) -> MergeStream<'a> {
+        MergeStream {
+            shared: self,
+            is_audio,
+        }
+    }
+}
+
+impl Progress for MergeStream<'_> {
+    fn start(&self, _label: &str, total: Option<u64>, already: u64) {
+        let mut st = self.shared.state.lock().expect("merge progress lock");
+        if self.is_audio {
+            st.audio_total = total;
+            st.audio_already = already;
+        } else {
+            st.video_total = total;
+            st.video_already = already;
+        }
+        let combined_total = match (st.video_total, st.audio_total) {
+            (Some(v), Some(a)) => Some(v.saturating_add(a)),
+            (Some(v), None) => Some(v),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let combined_pos = st
+            .video_already
+            .saturating_add(st.audio_already)
+            .saturating_add(self.shared.bytes.load(Ordering::Relaxed));
+        st.started = true;
+        drop(st);
+        self.shared
+            .inner
+            .start("video", combined_total, combined_pos);
+    }
+
+    fn advance(&self, bytes: u64) {
+        self.shared.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.shared.inner.advance(bytes);
+    }
+}
+
 /// Downloads the chosen (or best) format of `media` into `dir`.
 pub async fn download_media(
     client: &Client,
@@ -79,21 +230,47 @@ pub async fn download_media(
     options: &DownloadOptions,
     progress: &dyn Progress,
 ) -> Result<Saved> {
-    let selection = media.select(options.format.as_deref())?;
+    let want_audio = (options.audio_only || options.mp3) && media.kind == MediaKind::Video;
+    let selection = if want_audio && options.format.is_none() {
+        match media.choose("audio") {
+            Some(audio) => audio,
+            None => media.select(None)?,
+        }
+    } else if options.mp4 && options.format.is_none() && media.kind == MediaKind::Video {
+        select_mp4_friendly(media)?
+    } else {
+        media.select(options.format.as_deref())?
+    };
+
     progress.selected(match selection {
         Selection::Single(format) | Selection::Merge { video: format, .. } => format,
     });
-    let dest = dir.join(media.file_name_with_title(
-        match selection {
-            Selection::Single(format) => &format.ext,
-            Selection::Merge { video, audio } => merged_ext(video, audio),
-        },
-        options.use_title,
-    ));
+
+    let needs_extract_audio = want_audio
+        && match selection {
+            Selection::Single(f) => f.has_video,
+            Selection::Merge { .. } => true,
+        };
+    let raw_ext = match selection {
+        Selection::Single(format) => format.ext.as_str(),
+        Selection::Merge { video, audio } => merged_ext(video, audio),
+    };
+    let final_ext = if options.mp3 && media.kind == MediaKind::Video {
+        "mp3"
+    } else if needs_extract_audio {
+        "m4a"
+    } else if options.mp4 && media.kind == MediaKind::Video {
+        "mp4"
+    } else {
+        raw_ext
+    };
+    let dest = dir.join(media.file_name_with_title(final_ext, options.use_title));
     if options.skip_existing {
         // HLS downloads end up as `.ts` files when ffmpeg isn't installed.
         let mut candidates = vec![dest.clone()];
-        if matches!(selection, Selection::Single(f) if f.protocol == Protocol::Hls) {
+        if final_ext == raw_ext
+            && matches!(selection, Selection::Single(f) if f.protocol == Protocol::Hls)
+        {
             candidates.push(dest.with_extension("ts"));
         }
         for existing in candidates {
@@ -106,44 +283,393 @@ pub async fn download_media(
         }
     }
 
-    let path = match selection {
+    let needs_post = media.kind == MediaKind::Video
+        && (options.mp3
+            || needs_extract_audio
+            || (options.mp4 && raw_ext != "mp4")
+            || options.clip.is_some()
+            || options.embed_metadata);
+    if needs_post {
+        ensure_ffmpeg().await?;
+    }
+
+    let raw_dest = if final_ext == raw_ext {
+        dest.clone()
+    } else {
+        dest.with_extension(format!("raw.{raw_ext}"))
+    };
+
+    let mut path = match selection {
         Selection::Single(format) => {
             let label = if format.has_audio && !format.has_video {
                 "audio"
             } else {
                 media.kind.name()
             };
-            download_single(client, media, format, &dest, label, options, progress).await?
+            download_single(client, media, format, &raw_dest, label, options, progress).await?
         }
         Selection::Merge { video, audio } => {
             ensure_ffmpeg().await?;
-            let video_path = dest.with_extension(format!("video.{}", video.ext));
-            let audio_path = dest.with_extension(format!("audio.{}", audio.ext));
-            let video_path =
-                download_file(client, video, &video_path, "video", options, progress).await?;
-            let audio_path =
-                match download_file(client, audio, &audio_path, "audio", options, progress).await {
-                    Ok(path) => path,
-                    Err(e) => {
-                        let _ = fs::remove_file(&video_path).await;
-                        return Err(e);
-                    }
-                };
+            let video_path = raw_dest.with_extension(format!("video.{}", video.ext));
+            let audio_path = raw_dest.with_extension(format!("audio.{}", audio.ext));
+            let download_result = if video.protocol == Protocol::Hls {
+                tokio::try_join!(
+                    download_single(
+                        client,
+                        media,
+                        video,
+                        &video_path,
+                        "video",
+                        options,
+                        progress
+                    ),
+                    download_single(
+                        client,
+                        media,
+                        audio,
+                        &audio_path,
+                        "audio",
+                        options,
+                        &NoProgress
+                    ),
+                )
+            } else {
+                let combined = MergeProgress::new(progress);
+                let vp = combined.stream(false);
+                let ap = combined.stream(true);
+                tokio::try_join!(
+                    download_single(client, media, video, &video_path, "video", options, &vp),
+                    download_single(client, media, audio, &audio_path, "audio", options, &ap),
+                )
+            };
+            let (video_path, audio_path) = match download_result {
+                Ok(paths) => paths,
+                Err(e) => {
+                    let _ = fs::remove_file(&video_path).await;
+                    let _ = fs::remove_file(&audio_path).await;
+                    return Err(e);
+                }
+            };
             progress.phase("stitching video & soundtrack…");
-            let merged = merge(&video_path, &audio_path, &dest).await;
+            let merged = merge(&video_path, &audio_path, &raw_dest).await;
             let _ = fs::remove_file(&video_path).await;
             let _ = fs::remove_file(&audio_path).await;
             if let Err(e) = merged {
-                let _ = fs::remove_file(&dest).await;
+                let _ = fs::remove_file(&raw_dest).await;
                 return Err(e);
             }
-            dest
+            raw_dest
         }
     };
+
+    if needs_post {
+        let post_result = post_process(
+            client,
+            media,
+            &path,
+            &dest,
+            options,
+            needs_extract_audio,
+            progress,
+        )
+        .await;
+        if path != dest {
+            let _ = fs::remove_file(&path).await;
+        }
+        match post_result {
+            Ok(()) => path = dest,
+            Err(e) => {
+                if path != dest {
+                    let _ = fs::remove_file(&dest).await;
+                }
+                return Err(e);
+            }
+        }
+    }
+
     Ok(Saved {
         path,
         skipped: false,
     })
+}
+
+fn select_mp4_friendly(media: &Media) -> Result<Selection<'_>> {
+    let mp4_video = media
+        .formats
+        .iter()
+        .filter(|f| f.has_video && f.ext == "mp4")
+        .max_by_key(|f| {
+            let pixels = match (f.width, f.height) {
+                (Some(w), Some(h)) => u64::from(w) * u64::from(h),
+                (Some(s), None) | (None, Some(s)) => u64::from(s) * u64::from(s),
+                (None, None) => 0,
+            };
+            let h264 = f
+                .codec
+                .as_deref()
+                .is_some_and(|c| c.to_ascii_lowercase().contains("avc1") || c.contains("264"));
+            (pixels, h264, f.has_audio, f.bitrate.unwrap_or(0))
+        });
+    if let Some(video) = mp4_video {
+        if video.has_audio {
+            return Ok(Selection::Single(video));
+        }
+        let m4a_audio = media
+            .formats
+            .iter()
+            .filter(|f| f.has_audio && !f.has_video && f.ext == "m4a")
+            .max_by_key(|f| (f.audio_default, f.bitrate.unwrap_or(0)))
+            .or_else(|| {
+                media
+                    .formats
+                    .iter()
+                    .filter(|f| f.has_audio && !f.has_video)
+                    .max_by_key(|f| (f.audio_default, f.bitrate.unwrap_or(0)))
+            });
+        return Ok(match m4a_audio {
+            Some(audio) => Selection::Merge { video, audio },
+            None => Selection::Single(video),
+        });
+    }
+    media.select(None)
+}
+
+async fn post_process(
+    client: &Client,
+    media: &Media,
+    input: &Path,
+    dest: &Path,
+    options: &DownloadOptions,
+    needs_extract_audio: bool,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let mut thumb_path: Option<PathBuf> = None;
+    if options.embed_metadata
+        && let Some(thumb_url) = media.thumbnail.as_deref()
+        && let Ok(resp) = client.http_for(thumb_url).get(thumb_url).send().await
+        && let Ok(resp) = resp.error_for_status()
+        && let Ok(bytes) = resp.bytes().await
+        && !bytes.is_empty()
+        && !looks_like_error_page(&bytes[..bytes.len().min(512)])
+    {
+        let tmp = dest.with_extension("rjs-thumb.jpg");
+        if fs::write(&tmp, &bytes).await.is_ok() {
+            thumb_path = Some(tmp);
+        }
+    }
+
+    let phase_msg = if options.mp3 {
+        "converting to MP3…"
+    } else if needs_extract_audio {
+        "extracting audio…"
+    } else if options.clip.is_some() {
+        "trimming clip…"
+    } else if options.embed_metadata {
+        "embedding metadata…"
+    } else {
+        "packaging into MP4…"
+    };
+    progress.phase(phase_msg);
+
+    let result = run_post_ffmpeg(
+        media,
+        input,
+        dest,
+        options,
+        needs_extract_audio,
+        thumb_path.as_deref(),
+        false,
+    )
+    .await;
+    let final_result = match result {
+        Ok(()) => Ok(()),
+        // If stream copy fails (e.g. WebM/VP8/Opus into MP4 or non-keyframe clip), fall back to re-encoding.
+        Err(Error::Ffmpeg(_)) if !options.mp3 => {
+            run_post_ffmpeg(
+                media,
+                input,
+                dest,
+                options,
+                needs_extract_audio,
+                thumb_path.as_deref(),
+                true,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    if let Some(tmp) = thumb_path {
+        let _ = fs::remove_file(tmp).await;
+    }
+    final_result
+}
+
+async fn run_post_ffmpeg(
+    media: &Media,
+    input: &Path,
+    dest: &Path,
+    options: &DownloadOptions,
+    needs_extract_audio: bool,
+    thumb: Option<&Path>,
+    reencode: bool,
+) -> Result<()> {
+    let ext = dest.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let staged = dest.with_extension(format!("rjs-post.{ext}"));
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true);
+    cmd.args(["-y", "-loglevel", "error"]);
+    if let Some(clip) = options.clip {
+        if let Some(start) = clip.start {
+            cmd.args(["-ss", &format!("{start:.3}")]);
+        }
+        if let Some(end) = clip.end {
+            cmd.args(["-to", &format!("{end:.3}")]);
+        }
+    }
+    cmd.arg("-i").arg(input);
+
+    let attach_cover =
+        thumb.is_some() && matches!(ext, "mp4" | "m4a" | "mp3") && (!options.mp3 || !reencode);
+    if attach_cover && let Some(thumb) = thumb {
+        cmd.arg("-i").arg(thumb);
+    }
+
+    if options.mp3 {
+        cmd.args(["-map", "0:a:0"]);
+        if attach_cover {
+            cmd.args(["-map", "1:v:0", "-c:v", "copy", "-id3v2_version", "3"]);
+        } else {
+            cmd.arg("-vn");
+        }
+        cmd.args(["-c:a", "libmp3lame", "-q:a", "2"]);
+    } else if needs_extract_audio {
+        cmd.args(["-map", "0:a:0"]);
+        if attach_cover {
+            cmd.args([
+                "-map",
+                "1:v:0",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v:0",
+                "attached_pic",
+            ]);
+        } else {
+            cmd.arg("-vn");
+        }
+        if reencode {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        } else {
+            cmd.args(["-c:a", "copy"]);
+        }
+    } else {
+        cmd.args(["-map", "0:v?", "-map", "0:a?", "-map", "0:s?"]);
+        if attach_cover {
+            cmd.args([
+                "-map",
+                "1:v:0",
+                "-c:v:1",
+                "mjpeg",
+                "-disposition:v:1",
+                "attached_pic",
+            ]);
+        }
+        if reencode {
+            if ext == "mp4" {
+                cmd.args([
+                    "-c:v:0", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", "-b:a",
+                    "192k",
+                ]);
+            } else {
+                cmd.args(["-c", "copy"]);
+            }
+        } else {
+            cmd.args(["-c:v:0", "copy", "-c:a", "copy"]);
+        }
+        if ext == "mp4" {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+    }
+
+    if options.embed_metadata {
+        if let Some(title) = media.title.as_deref() {
+            cmd.args(["-metadata", &format!("title={title}")]);
+        }
+        if let Some(author) = media.author.as_deref() {
+            cmd.args(["-metadata", &format!("artist={author}")]);
+        }
+        cmd.args([
+            "-metadata",
+            &format!(
+                "comment={}:{}",
+                media.platform.name().to_lowercase(),
+                media.id
+            ),
+        ]);
+    }
+
+    cmd.arg(&staged);
+    let status = cmd.status().await;
+    match status {
+        Ok(s) if s.success() => {
+            fs::rename(&staged, dest).await?;
+            Ok(())
+        }
+        Ok(s) => {
+            let _ = fs::remove_file(&staged).await;
+            Err(Error::Ffmpeg(format!("post-processing failed ({s})")))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Ffmpeg(
+            "ffmpeg is not installed; it's needed for audio extraction, clipping, or metadata"
+                .into(),
+        )),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// Embeds WebVTT subtitle files directly into `media_path` as soft subtitle tracks.
+pub async fn embed_subtitles(media_path: &Path, subtitles: &[(String, PathBuf)]) -> Result<()> {
+    if subtitles.is_empty() {
+        return Ok(());
+    }
+    ensure_ffmpeg().await?;
+    let ext = media_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4");
+    if !matches!(ext, "mp4" | "mkv" | "webm") {
+        return Ok(());
+    }
+    let staged = media_path.with_extension(format!("rjs-subs.{ext}"));
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true);
+    cmd.args(["-y", "-loglevel", "error", "-i"]).arg(media_path);
+    for (_, sub_path) in subtitles {
+        cmd.arg("-i").arg(sub_path);
+    }
+    cmd.args(["-map", "0"]);
+    for i in 0..subtitles.len() {
+        cmd.args(["-map", &format!("{}:0", i + 1)]);
+    }
+    cmd.args(["-c:v", "copy", "-c:a", "copy"]);
+    let sub_codec = if ext == "mp4" { "mov_text" } else { "webvtt" };
+    cmd.args(["-c:s", sub_codec]);
+    for (i, (lang, _)) in subtitles.iter().enumerate() {
+        let code: String = lang.chars().take(3).collect();
+        cmd.args([&format!("-metadata:s:s:{i}"), &format!("language={code}")]);
+    }
+    cmd.arg(&staged);
+    let status = cmd.status().await;
+    match status {
+        Ok(s) if s.success() => {
+            fs::rename(&staged, media_path).await?;
+            Ok(())
+        }
+        Ok(s) => {
+            let _ = fs::remove_file(&staged).await;
+            Err(Error::Ffmpeg(format!("embedding subtitles failed ({s})")))
+        }
+        Err(e) => Err(Error::Io(e)),
+    }
 }
 
 /// Downloads a WebVTT subtitle file next to `media_path` as `<stem>.<lang>.vtt`.
@@ -209,8 +735,10 @@ fn merged_ext(video: &Format, audio: &Format) -> &'static str {
     if incompat { "mkv" } else { "mp4" }
 }
 
-// TikTok advertises several URLs for the same encoding. Retry those URLs only;
-// never replace a requested quality with a smaller or silent variant.
+// TikTok advertises several URLs for the same encoding; YouTube often offers
+// both direct HTTP and HLS streams at the exact same resolution (where one may
+// return 403 while the sibling works). Retry same-quality siblings only; never
+// replace a requested quality with a smaller or silent variant.
 async fn download_single(
     client: &Client,
     media: &Media,
@@ -241,13 +769,46 @@ async fn download_single(
                 })
                 .take(3),
         );
+    } else if media.platform == crate::Platform::YouTube
+        && !options
+            .format
+            .as_deref()
+            .is_some_and(|wanted| wanted.trim().eq_ignore_ascii_case(&primary.id))
+    {
+        let mut seen = std::collections::HashSet::from([primary.url.as_str()]);
+        let mut siblings: Vec<&Format> = media
+            .formats
+            .iter()
+            .filter(|f| {
+                f.has_video == primary.has_video
+                    && f.has_audio == primary.has_audio
+                    && if primary.has_video {
+                        primary.width.is_some()
+                            && primary.height.is_some()
+                            && f.width == primary.width
+                            && f.height == primary.height
+                    } else {
+                        f.audio_language == primary.audio_language
+                    }
+                    && seen.insert(f.url.as_str())
+            })
+            .collect();
+        // Prefer trying the alternate protocol (e.g. HLS if direct HTTP got 403),
+        // then highest bitrate at that exact same resolution.
+        siblings.sort_by_key(|f| {
+            std::cmp::Reverse((f.protocol != primary.protocol, f.bitrate.unwrap_or(0)))
+        });
+        candidates.extend(siblings.into_iter().take(2));
     }
     if candidates.len() == 1 {
         return download_file(client, primary, dest, label, options, progress).await;
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut last_error = None;
-    for candidate in candidates {
+    for (idx, candidate) in candidates.into_iter().enumerate() {
+        if idx > 0 {
+            progress.selected(candidate);
+        }
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let attempt = dest
             .parent()
@@ -265,8 +826,14 @@ async fn download_single(
                 return Ok(final_path);
             }
             Err(error) => {
+                let _ = fs::remove_dir_all(&attempt).await;
+                let can_try_sibling = media.platform == crate::Platform::TikTok
+                    || matches!(&error, Error::Network(e) if e.status() == Some(StatusCode::FORBIDDEN))
+                    || matches!(&error, Error::Stream(_));
                 last_error = Some(error);
-                fs::remove_dir_all(&attempt).await?;
+                if !can_try_sibling {
+                    break;
+                }
             }
         }
     }
@@ -315,9 +882,10 @@ async fn download_file(
             } else {
                 None
             };
-            // A strong validator pins every parallel request to the same representation.
-            // Without one, use one response instead of risking mixed remote versions.
-            let validator = probe
+            // A validator (strong ETag or Last-Modified) pins every parallel request to
+            // the same representation. Without one, use one response instead of risking
+            // mixed remote versions.
+            let etag = probe
                 .headers()
                 .get(ETAG)
                 .filter(|value| {
@@ -326,12 +894,24 @@ async fn download_file(
                         .is_ok_and(|s| s.starts_with('"') && s.ends_with('"'))
                 })
                 .cloned();
+            let last_modified = if etag.is_none() {
+                probe
+                    .headers()
+                    .get(LAST_MODIFIED)
+                    .filter(|value| !value.is_empty())
+                    .cloned()
+            } else {
+                None
+            };
+            let has_validator = etag.is_some() || last_modified.is_some();
             drop(probe);
-            if let Some(validator) = validator.as_ref() {
-                headers.insert(IF_MATCH, validator.clone());
+            if let Some(etag) = etag {
+                headers.insert(IF_MATCH, etag);
+            } else if let Some(lm) = last_modified {
+                headers.insert(IF_UNMODIFIED_SINCE, lm);
             }
 
-            match total.filter(|_| validator.is_some()) {
+            match total.filter(|_| has_validator) {
                 Some(total) => {
                     let result = download_pieces(
                         client,
@@ -348,6 +928,7 @@ async fn download_file(
                         // Some CDNs accept the probe but ignore later range requests.
                         // Restart with a complete response; never append it to a piece.
                         headers.remove(IF_MATCH);
+                        headers.remove(IF_UNMODIFIED_SINCE);
                         download_whole_with_hint(
                             client,
                             &format.url,
@@ -466,6 +1047,7 @@ async fn download_pieces(
     use sha2::{Digest, Sha256};
     let validator = headers
         .get(IF_MATCH)
+        .or_else(|| headers.get(IF_UNMODIFIED_SINCE))
         .ok_or(Error::InvalidMedia("range download has no validator"))?;
     let mut hash = Sha256::new();
     hash.update(url.as_bytes());
@@ -549,17 +1131,22 @@ async fn fetch_range(
             return Ok(());
         }
 
+        let chunk_end = end.min((start + have).saturating_add(MAX_RANGE_CHUNK - 1));
         let result = stream_range(
             client,
             url,
             headers,
             path,
             start + have,
-            end,
+            chunk_end,
             total,
             progress,
         )
         .await;
+        if result.is_ok() {
+            failures = 0;
+            continue;
+        }
         if file_len(path).await == want {
             return result;
         }
@@ -616,6 +1203,15 @@ async fn stream_range(
     reject_encoded_response(resp.headers())?;
     if let (Some(expected), Some(actual)) = (headers.get(IF_MATCH), resp.headers().get(ETAG))
         && expected != actual
+    {
+        return Err(Error::InvalidMedia(
+            "server returned a different representation",
+        ));
+    }
+    if let (Some(expected), Some(actual)) = (
+        headers.get(IF_UNMODIFIED_SINCE),
+        resp.headers().get(LAST_MODIFIED),
+    ) && expected != actual
     {
         return Err(Error::InvalidMedia(
             "server returned a different representation",
@@ -891,6 +1487,7 @@ fn header_map(pairs: &[(String, String)]) -> HeaderMap {
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     headers.remove(RANGE);
     headers.remove(IF_MATCH);
+    headers.remove(IF_UNMODIFIED_SINCE);
     headers
 }
 
@@ -1619,5 +2216,183 @@ mod tests {
         assert_eq!(fs::read(&saved.path).await.unwrap(), b"audio");
         fs::remove_dir_all(dir).await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parses_clip_ranges() {
+        assert_eq!(
+            ClipRange::parse("0:30-1:15").unwrap(),
+            ClipRange {
+                start: Some(30.0),
+                end: Some(75.0),
+            }
+        );
+        assert_eq!(
+            ClipRange::parse("1:02:03.5-1:05:00").unwrap(),
+            ClipRange {
+                start: Some(3723.5),
+                end: Some(3900.0),
+            }
+        );
+        assert_eq!(
+            ClipRange::parse("-45").unwrap(),
+            ClipRange {
+                start: None,
+                end: Some(45.0),
+            }
+        );
+        assert_eq!(
+            ClipRange::parse("10-").unwrap(),
+            ClipRange {
+                start: Some(10.0),
+                end: None,
+            }
+        );
+        for bad in ["", "-", "30", "1:00-0:30", "1:00-1:00", "0:75-2:00", "a-b"] {
+            assert!(ClipRange::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn last_modified_enables_validated_range_download() {
+        let (url, server) = local_server(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/4\r\nLast-Modified: Mon, 07 Dec 2026 09:56:43 GMT\r\nContent-Length: 1\r\nConnection: close\r\n\r\na",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nLast-Modified: Mon, 07 Dec 2026 09:56:43 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwxyz",
+        ]);
+        let path = test_path("last-mod.mp4");
+        download_file(
+            &Client::new().unwrap(),
+            &Format::mp4("test", &url),
+            &path,
+            "test",
+            &DownloadOptions::default(),
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), b"wxyz");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("if-unmodified-since: mon, 07 dec 2026 09:56:43 gmt"));
+        fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_last_modified_on_range() {
+        let (url, server) = local_server(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nLast-Modified: Tue, 08 Dec 2026 09:56:43 GMT\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwxyz",
+        ]);
+        let path = test_path("bad-lm");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            IF_UNMODIFIED_SINCE,
+            HeaderValue::from_static("Mon, 07 Dec 2026 09:56:43 GMT"),
+        );
+        assert!(
+            stream_range(
+                &Client::new().unwrap(),
+                &url,
+                &headers,
+                &path,
+                0,
+                3,
+                4,
+                &NoProgress
+            )
+            .await
+            .is_err()
+        );
+        assert!(!path.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mp4_selection_prefers_mp4_and_m4a() {
+        let mut webm_v = Format::mp4("315", "v1");
+        webm_v.ext = "webm".into();
+        webm_v.width = Some(3840);
+        webm_v.height = Some(2160);
+        webm_v.has_audio = false;
+
+        let mut mp4_v = Format::mp4("137", "v2");
+        mp4_v.ext = "mp4".into();
+        mp4_v.width = Some(1920);
+        mp4_v.height = Some(1080);
+        mp4_v.has_audio = false;
+        mp4_v.codec = Some("avc1.640028".into());
+
+        let mut webm_a = Format::mp4("251", "a1");
+        webm_a.ext = "webm".into();
+        webm_a.has_video = false;
+        webm_a.bitrate = Some(160000);
+
+        let mut m4a_a = Format::mp4("140", "a2");
+        m4a_a.ext = "m4a".into();
+        m4a_a.has_video = false;
+        m4a_a.bitrate = Some(128000);
+
+        let media = Media {
+            platform: crate::Platform::YouTube,
+            kind: MediaKind::Video,
+            id: "1".into(),
+            title: None,
+            author: None,
+            thumbnail: None,
+            duration: None,
+            index: None,
+            formats: vec![webm_v, mp4_v, webm_a, m4a_a],
+            subtitles: Vec::new(),
+        };
+        assert!(
+            matches!(select_mp4_friendly(&media).unwrap(), Selection::Merge { video, audio } if video.id == "137" && audio.id == "140")
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_403_retries_same_resolution_sibling_without_downgrading() {
+        let (url, server) = local_server(vec![
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nvideo",
+        ]);
+        let mut primary = Format::mp4("137", format!("{url}?a=1"));
+        primary.width = Some(1920);
+        primary.height = Some(1080);
+        primary.bitrate = Some(4_000_000);
+        let mut sibling = Format::mp4("299", format!("{url}?a=2"));
+        sibling.width = Some(1920);
+        sibling.height = Some(1080);
+        sibling.bitrate = Some(3_500_000);
+        let media = Media {
+            platform: crate::Platform::YouTube,
+            kind: MediaKind::Video,
+            id: "yt-403-sibling".into(),
+            title: None,
+            author: None,
+            thumbnail: None,
+            duration: None,
+            index: None,
+            formats: vec![primary, sibling],
+            subtitles: Vec::new(),
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "rjs-yt-sibling-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).await.unwrap();
+        let saved = download_media(
+            &Client::new().unwrap(),
+            &media,
+            &dir,
+            &DownloadOptions::default(),
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs::read(&saved.path).await.unwrap(), b"video");
+        fs::remove_dir_all(dir).await.unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 }

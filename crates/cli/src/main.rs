@@ -1,33 +1,39 @@
 mod ui;
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use rjs_core::{Client, DownloadOptions, Media, Result, Selection};
+use futures_util::{StreamExt, stream};
+use indicatif::MultiProgress;
+use rjs_core::{Client, ClipRange, DownloadOptions, Media, Result, Selection};
 
 const EXAMPLES: &str = "\
 Examples:
   rjs \"https://youtu.be/jNQXAC9IVRw\"              Grab a video in its best quality
-  rjs -t --subs \"https://youtu.be/jNQXAC9IVRw\"    Save with title + English subtitles
+  rjs -t --subs --embed \"<youtube link>\"          Title filename + embedded subtitles & cover
+  rjs --mp3 \"<any video link>\"                    Save clean MP3 audio from any site
+  rjs --mp4 \"<youtube link>\"                      Universal MP4 (plays on iPhone/Mac/WhatsApp)
+  rjs --clip 0:30-1:15 \"<link>\"                   Trim an exact clip on the fly
   rjs -i \"<link>\"                                 Peek at formats & subtitles
   rjs --choose \"<link>\"                           Pick video/audio from a menu
-  rjs --audio \"<link>\"                            Just the soundtrack, please
   rjs -f 720 \"<link>\"                             Cap at 720p (or -f 137+140 by ID)
-  rjs -l 5 \"https://youtube.com/playlist?list=..\" First 5 videos of a playlist
-  rjs -o ~/Videos \"<link>\"                        Save somewhere tidier
+  rjs -l 10 \"https://youtube.com/@mkbhd\"          Latest 10 videos from a channel or playlist
+  rjs -o ~/Videos --archive done.txt \"<board>\"    Skip already-grabbed items even if moved
   rjs -b chrome \"<instagram story link>\"          Borrow your browser logins";
 
 /// Grab videos and pictures from YouTube, TikTok, Instagram, Facebook, X and Pinterest.
 ///
 /// Also handles Pornhub, YouPorn, RedTube, Eporner, XVideos, XNXX, xHamster and SpankBang.
-/// Hand it a post link to grab it, or a YouTube playlist / TikTok profile / Pinterest board to pull the whole stash.
+/// Hand it a post link to grab it, or a YouTube channel / playlist / TikTok profile / Pinterest board to pull the whole stash.
 #[derive(Parser)]
 #[command(version, after_help = EXAMPLES)]
 struct Args {
-    /// Post, video, playlist, board, or profile links (quote links with `&` so your shell behaves).
+    /// Post, video, channel, playlist, board, or profile links (quote links with `&` so your shell behaves).
     #[arg(required_unless_present = "batch_file", value_name = "LINK")]
     links: Vec<String>,
 
@@ -54,7 +60,7 @@ struct Args {
     /// Show the format menu and let you pick (Enter = best).
     #[arg(
         long,
-        conflicts_with_all = ["format", "audio", "info", "dump_json"],
+        conflicts_with_all = ["format", "audio", "mp3", "info", "dump_json"],
         help_heading = "Quality & inspection"
     )]
     choose: bool,
@@ -64,9 +70,25 @@ struct Args {
     #[arg(short, long, help_heading = "Quality & inspection")]
     format: Option<String>,
 
-    /// Grab only the best separate audio stream.
-    #[arg(long, conflicts_with = "format", help_heading = "Quality & inspection")]
+    /// Grab audio only (uses an audio stream when offered, or extracts via ffmpeg).
+    #[arg(long, conflicts_with_all = ["format", "mp4"], help_heading = "Quality & inspection")]
     audio: bool,
+
+    /// Save audio as high-quality `.mp3` (works on any video site via ffmpeg).
+    #[arg(long, conflicts_with_all = ["format", "mp4", "audio"], help_heading = "Quality & inspection")]
+    mp3: bool,
+
+    /// Prefer broadly compatible `.mp4` output (remuxing via ffmpeg when needed).
+    #[arg(long, help_heading = "Quality & inspection")]
+    mp4: bool,
+
+    /// Trim a clip by timestamp range, e.g. `0:30-1:15`, `10-25`, or `-45`.
+    #[arg(long, value_name = "START-END", help_heading = "Quality & inspection")]
+    clip: Option<String>,
+
+    /// Embed title, author, cover thumbnail, and downloaded `--subs` tracks via ffmpeg.
+    #[arg(long, help_heading = "Quality & inspection")]
+    embed: bool,
 
     /// Also save subtitles as `.vtt` (`--subs` = `en`, or `--subs=en,es`, `--subs=all`).
     #[arg(
@@ -97,6 +119,10 @@ struct Args {
     #[arg(long, help_heading = "Saving")]
     force: bool,
 
+    /// Remember downloaded IDs in FILE and skip them on future runs.
+    #[arg(long, value_name = "FILE", help_heading = "Saving")]
+    archive: Option<PathBuf>,
+
     /// Parallel connections per file (more = faster, up to a point).
     #[arg(
         short,
@@ -106,6 +132,16 @@ struct Args {
         help_heading = "Saving"
     )]
     connections: u16,
+
+    /// Parallel item downloads for carousels, playlists, boards, profiles, and batches.
+    #[arg(
+        short,
+        long,
+        default_value_t = 4,
+        value_parser = clap::value_parser!(u16).range(1..=16),
+        help_heading = "Saving"
+    )]
+    jobs: u16,
 
     /// Grab only the profile picture (TikTok or Pinterest).
     #[arg(short, long, help_heading = "Playlists, profiles & boards")]
@@ -152,6 +188,26 @@ async fn main() -> ExitCode {
         eprintln!("no links supplied");
         return ExitCode::FAILURE;
     }
+    let clip = match args.clip.as_deref() {
+        Some(spec) => match ClipRange::parse(spec) {
+            Ok(range) => Some(range),
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let archive = match args.archive.as_deref() {
+        Some(path) => match Archive::load(path) {
+            Ok(a) => Some(Arc::new(Mutex::new(a))),
+            Err(error) => {
+                eprintln!("could not read archive {}: {error}", path.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let client = match Client::new() {
         Ok(client) => client,
         Err(e) => {
@@ -167,15 +223,17 @@ async fn main() -> ExitCode {
     let mut session = Session {
         options: DownloadOptions {
             connections: args.connections.into(),
-            format: if args.audio {
-                Some("audio".into())
-            } else {
-                args.format.clone()
-            },
+            format: args.format.clone(),
             skip_existing: !args.force,
             use_title: args.title,
+            audio_only: args.audio,
+            mp3: args.mp3,
+            mp4: args.mp4,
+            clip,
+            embed_metadata: args.embed,
         },
         totals: ui::Totals::default(),
+        archive,
         client,
         args,
     };
@@ -208,14 +266,68 @@ async fn main() -> ExitCode {
     }
 }
 
+struct Archive {
+    path: PathBuf,
+    seen: HashSet<String>,
+}
+
+impl Archive {
+    fn load(path: &Path) -> std::io::Result<Self> {
+        let mut seen = HashSet::new();
+        match std::fs::read_to_string(path) {
+            Ok(contents) => {
+                for line in contents.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    seen.insert(line.to_owned());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            seen,
+        })
+    }
+
+    fn key(media: &Media) -> String {
+        format!("{}:{}", media.platform.name().to_lowercase(), media.id)
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.seen.contains(key)
+    }
+
+    fn record(&mut self, key: String) -> std::io::Result<()> {
+        if !self.seen.insert(key.clone()) {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        writeln!(file, "{key}")
+    }
+}
+
 struct Session {
     client: Client,
     args: Args,
     options: DownloadOptions,
     totals: ui::Totals,
+    archive: Option<Arc<Mutex<Archive>>>,
 }
 
 impl Session {
+    fn effective_jobs(&self) -> usize {
+        if self.args.choose {
+            1
+        } else {
+            usize::from(self.args.jobs).clamp(1, 16)
+        }
+    }
     async fn run(&mut self, link: &str) -> Result<()> {
         if self.args.dump_json {
             return self.metadata(link).await;
@@ -258,15 +370,32 @@ impl Session {
         }
 
         let output = self.args.output.clone();
-        for (i, media) in items.iter().enumerate() {
-            let label = ui::item_label(media, i + 1, items.len());
-            if self.args.info {
+        if self.args.info {
+            for (i, media) in items.iter().enumerate() {
+                let label = ui::item_label(media, i + 1, items.len());
                 if !self.args.quiet {
                     ui::media_info(media, Some(&label), i + 1 == items.len());
                 }
-            } else {
-                self.save(media, &label, &output).await;
             }
+        } else {
+            let batch: Vec<(Media, String)> = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, media)| {
+                    let label = ui::item_label(&media, i + 1, 1);
+                    (media, label)
+                })
+                .collect();
+            let count = batch.len();
+            let batch = batch
+                .into_iter()
+                .enumerate()
+                .map(|(i, (media, _))| {
+                    let label = ui::item_label(&media, i + 1, count);
+                    (media, label)
+                })
+                .collect();
+            self.save_batch(batch, &output).await;
         }
         Ok(())
     }
@@ -330,7 +459,7 @@ impl Session {
                 break;
             }
             let message = if is_youtube {
-                format!("Resolving video {}…", posts + 1)
+                format!("Resolving videos ({}+)…", posts + 1)
             } else if posts == 0 {
                 "Fetching the first batch of posts…".into()
             } else {
@@ -342,21 +471,30 @@ impl Session {
             let Some(page) = page else {
                 break;
             };
-            for media in &page {
+            let mut batch = Vec::new();
+            let mut hit_limit = false;
+            for media in page {
                 // Slideshow pictures share their post's ID prefix and count as one post.
                 let post = media.id.split('_').next().map(str::to_owned);
                 if post != last_post {
                     if posts == limit {
-                        break 'pages;
+                        hit_limit = true;
+                        break;
                     }
                     posts += 1;
                     last_post = post;
                 }
-                let label = format!("{} {posts}", ui::item_label(media, 1, 1));
-                self.save(media, &label, &dir).await;
+                let label = format!("{} {posts}", ui::item_label(&media, 1, 1));
+                batch.push((media, label));
+            }
+            if !batch.is_empty() {
+                self.save_batch(batch, &dir).await;
+            }
+            if hit_limit {
+                break 'pages;
             }
             // Be gentle with the site between pages.
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
 
         if posts == 0 && !self.args.quiet {
@@ -371,8 +509,157 @@ impl Session {
         Ok(())
     }
 
+    async fn save_batch(&mut self, items: Vec<(Media, String)>, dir: &Path) {
+        let jobs = self.effective_jobs();
+        if items.len() <= 1 || jobs <= 1 {
+            for (media, label) in &items {
+                self.save(media, label, dir).await;
+            }
+            return;
+        }
+        if let Err(e) = create_dir(dir) {
+            for (_, label) in &items {
+                ui::item_failed(label, &e);
+                self.totals.failed += 1;
+            }
+            return;
+        }
+
+        let multi = Arc::new(MultiProgress::new());
+        let quiet = self.args.quiet;
+        let subs = self.args.subs.clone();
+        let embed = self.args.embed;
+        let client = self.client.clone();
+        let options = self.options.clone();
+        let archive = self.archive.clone();
+        let dir_buf = dir.to_path_buf();
+
+        let results: Vec<ui::Totals> = stream::iter(items)
+            .map(|(media, label)| {
+                let multi = Arc::clone(&multi);
+                let client = client.clone();
+                let options = options.clone();
+                let archive = archive.clone();
+                let dir = dir_buf.clone();
+                let subs = subs.clone();
+                async move {
+                    let mut delta = ui::Totals::default();
+                    let archive_key = Archive::key(&media);
+                    if options.skip_existing
+                        && archive
+                            .as_ref()
+                            .is_some_and(|a| a.lock().expect("archive lock").contains(&archive_key))
+                    {
+                        if !quiet {
+                            let _ = multi.println(ui::skipped_archive_line(&label, &archive_key));
+                        }
+                        delta.skipped += 1;
+                        return delta;
+                    }
+                    let format = match media.select(options.format.as_deref()) {
+                        Ok(Selection::Single(f)) | Ok(Selection::Merge { video: f, .. }) => {
+                            Some(f.clone())
+                        }
+                        Err(_) => None,
+                    };
+                    let row_label = if options.audio_only
+                        || options.mp3
+                        || format.as_ref().is_some_and(|f| f.has_audio && !f.has_video)
+                    {
+                        "audio".to_owned()
+                    } else {
+                        label
+                    };
+                    let bar = ui::Bar::in_multi(Some(&multi), &row_label, quiet);
+                    let result =
+                        rjs_core::download_media(&client, &media, &dir, &options, &bar).await;
+                    bar.clear();
+                    match result {
+                        Ok(saved) if saved.skipped => {
+                            if !quiet {
+                                let _ = multi.println(ui::skipped_line(&row_label, &saved.path));
+                            }
+                            delta.skipped += 1;
+                            if let Some(a) = &archive {
+                                let _ = a.lock().expect("archive lock").record(archive_key);
+                            }
+                            download_subtitles_for(
+                                &client,
+                                &media,
+                                &saved.path,
+                                subs.as_deref(),
+                                options.skip_existing,
+                                embed,
+                                quiet,
+                                Some(&multi),
+                                &mut delta,
+                            )
+                            .await;
+                        }
+                        Ok(saved) => {
+                            download_subtitles_for(
+                                &client,
+                                &media,
+                                &saved.path,
+                                subs.as_deref(),
+                                options.skip_existing,
+                                embed,
+                                quiet,
+                                Some(&multi),
+                                &mut delta,
+                            )
+                            .await;
+                            let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
+                            let actual_format = bar.format().or(format);
+                            if !quiet {
+                                let _ = multi.println(ui::saved_line(
+                                    &row_label,
+                                    actual_format.as_ref(),
+                                    bytes,
+                                    &saved.path,
+                                ));
+                            }
+                            delta.saved += 1;
+                            delta.bytes += bytes;
+                            if let Some(a) = &archive {
+                                let _ = a.lock().expect("archive lock").record(archive_key);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = multi.println(ui::item_failed_line(&row_label, &e));
+                            delta.failed += 1;
+                        }
+                    }
+                    delta
+                }
+            })
+            .buffer_unordered(jobs)
+            .collect()
+            .await;
+
+        for d in results {
+            self.totals.saved += d.saved;
+            self.totals.skipped += d.skipped;
+            self.totals.failed += d.failed;
+            self.totals.bytes += d.bytes;
+        }
+    }
+
     /// Downloads one item and prints how it went; failures don't stop the remaining items.
     async fn save(&mut self, media: &Media, label: &str, dir: &Path) {
+        let archive_key = Archive::key(media);
+        if self.options.skip_existing
+            && self
+                .archive
+                .as_ref()
+                .is_some_and(|a| a.lock().expect("archive lock").contains(&archive_key))
+        {
+            if !self.args.quiet {
+                println!("{}", ui::skipped_archive_line(label, &archive_key));
+            }
+            self.totals.skipped += 1;
+            return;
+        }
         let mut options = self.options.clone();
         if self.args.choose && media.kind == rjs_core::MediaKind::Video {
             match choose_format(media) {
@@ -388,7 +675,10 @@ impl Session {
             Ok(Selection::Single(f)) | Ok(Selection::Merge { video: f, .. }) => Some(f.clone()),
             Err(_) => None,
         };
-        let label = if format.as_ref().is_some_and(|f| f.has_audio && !f.has_video) {
+        let label = if options.audio_only
+            || options.mp3
+            || format.as_ref().is_some_and(|f| f.has_audio && !f.has_video)
+        {
             "audio"
         } else {
             label
@@ -408,17 +698,53 @@ impl Session {
                     ui::skipped(label, &saved.path);
                 }
                 self.totals.skipped += 1;
-                self.save_subtitles(media, &saved.path).await;
+                if let Some(a) = &self.archive {
+                    let _ = a.lock().expect("archive lock").record(archive_key);
+                }
+                let mut sub_totals = ui::Totals::default();
+                download_subtitles_for(
+                    &self.client,
+                    media,
+                    &saved.path,
+                    self.args.subs.as_deref(),
+                    self.options.skip_existing,
+                    self.args.embed,
+                    self.args.quiet,
+                    None,
+                    &mut sub_totals,
+                )
+                .await;
+                self.totals.saved += sub_totals.saved;
+                self.totals.skipped += sub_totals.skipped;
+                self.totals.failed += sub_totals.failed;
+                self.totals.bytes += sub_totals.bytes;
             }
             Ok(saved) => {
+                let mut sub_totals = ui::Totals::default();
+                download_subtitles_for(
+                    &self.client,
+                    media,
+                    &saved.path,
+                    self.args.subs.as_deref(),
+                    self.options.skip_existing,
+                    self.args.embed,
+                    self.args.quiet,
+                    None,
+                    &mut sub_totals,
+                )
+                .await;
                 let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
                 let actual_format = bar.format().or(format);
                 if !self.args.quiet {
                     ui::saved(label, actual_format.as_ref(), bytes, &saved.path);
                 }
-                self.totals.saved += 1;
-                self.totals.bytes += bytes;
-                self.save_subtitles(media, &saved.path).await;
+                self.totals.saved += 1 + sub_totals.saved;
+                self.totals.skipped += sub_totals.skipped;
+                self.totals.failed += sub_totals.failed;
+                self.totals.bytes += bytes + sub_totals.bytes;
+                if let Some(a) = &self.archive {
+                    let _ = a.lock().expect("archive lock").record(archive_key);
+                }
             }
             Err(e) => {
                 ui::item_failed(label, &e);
@@ -426,59 +752,93 @@ impl Session {
             }
         }
     }
+}
 
-    async fn save_subtitles(&mut self, media: &Media, media_path: &Path) {
-        let Some(wanted) = self.args.subs.as_deref() else {
-            return;
-        };
-        if media.kind != rjs_core::MediaKind::Video {
-            return;
+#[allow(clippy::too_many_arguments)]
+async fn download_subtitles_for(
+    client: &Client,
+    media: &Media,
+    media_path: &Path,
+    wanted: Option<&str>,
+    skip_existing: bool,
+    embed: bool,
+    quiet: bool,
+    multi: Option<&MultiProgress>,
+    totals: &mut ui::Totals,
+) {
+    let Some(wanted) = wanted else {
+        return;
+    };
+    if media.kind != rjs_core::MediaKind::Video {
+        return;
+    }
+    if media.subtitles.is_empty() {
+        if !quiet && multi.is_none() {
+            ui::note("No subtitles available for this video.");
         }
-        if media.subtitles.is_empty() {
-            if !self.args.quiet {
-                ui::note("No subtitles available for this video.");
-            }
-            return;
+        return;
+    }
+    let picked = media.select_subtitles(wanted);
+    if picked.is_empty() {
+        if !quiet && multi.is_none() {
+            ui::note(&format!(
+                "No subtitles matched \"{wanted}\" (run with -i to see available languages)."
+            ));
         }
-        let picked = media.select_subtitles(wanted);
-        if picked.is_empty() {
-            if !self.args.quiet {
-                ui::note(&format!(
-                    "No subtitles matched \"{wanted}\" (run with -i to see available languages)."
-                ));
-            }
-            return;
-        }
-        for sub in picked {
-            let label = format!("subs {}", sub.lang);
-            match rjs_core::download_subtitle(
-                &self.client,
-                sub,
-                media_path,
-                self.options.skip_existing,
-            )
-            .await
-            {
-                Ok(saved) if saved.skipped => {
-                    if !self.args.quiet {
-                        ui::skipped(&label, &saved.path);
+        return;
+    }
+    let mut downloaded_for_embed: Vec<(String, PathBuf)> = Vec::new();
+    for sub in picked {
+        let label = format!("subs {}", sub.lang);
+        match rjs_core::download_subtitle(client, sub, media_path, skip_existing).await {
+            Ok(saved) if saved.skipped => {
+                if !quiet {
+                    match multi {
+                        Some(mp) => {
+                            let _ = mp.println(ui::skipped_line(&label, &saved.path));
+                        }
+                        None => ui::skipped(&label, &saved.path),
                     }
-                    self.totals.skipped += 1;
                 }
-                Ok(saved) => {
-                    let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
-                    if !self.args.quiet {
-                        ui::saved(&label, None, bytes, &saved.path);
+                totals.skipped += 1;
+                downloaded_for_embed.push((sub.lang.clone(), saved.path));
+            }
+            Ok(saved) => {
+                let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
+                if !quiet {
+                    match multi {
+                        Some(mp) => {
+                            let _ = mp.println(ui::saved_line(&label, None, bytes, &saved.path));
+                        }
+                        None => ui::saved(&label, None, bytes, &saved.path),
                     }
-                    self.totals.saved += 1;
-                    self.totals.bytes += bytes;
                 }
-                Err(e) => {
-                    ui::item_failed(&label, &e);
-                    self.totals.failed += 1;
+                totals.saved += 1;
+                totals.bytes += bytes;
+                downloaded_for_embed.push((sub.lang.clone(), saved.path));
+            }
+            Err(e) => {
+                match multi {
+                    Some(mp) => {
+                        let _ = mp.println(ui::item_failed_line(&label, &e));
+                    }
+                    None => ui::item_failed(&label, &e),
                 }
+                totals.failed += 1;
             }
         }
+    }
+    if embed
+        && !downloaded_for_embed.is_empty()
+        && let Err(e) = rjs_core::embed_subtitles(media_path, &downloaded_for_embed).await
+    {
+        match multi {
+            Some(mp) => {
+                let _ = mp.println(ui::item_failed_line("embed subs", &e));
+            }
+            None => ui::item_failed("embed subs", &e),
+        }
+        totals.failed += 1;
     }
 }
 
@@ -658,5 +1018,44 @@ mod tests {
         );
         assert!(Args::try_parse_from(["rjs"]).is_err());
         assert!(Args::try_parse_from(["rjs", "https://example.com"]).is_ok());
+    }
+
+    #[test]
+    fn supports_mp3_mp4_clip_embed_archive_and_jobs() {
+        let mp3 = Args::try_parse_from([
+            "rjs",
+            "--mp3",
+            "--embed",
+            "--clip",
+            "0:10-0:45",
+            "--archive",
+            "done.txt",
+            "-j",
+            "6",
+            "link",
+        ])
+        .unwrap();
+        assert!(mp3.mp3 && mp3.embed && mp3.jobs == 6);
+        assert_eq!(mp3.clip.as_deref(), Some("0:10-0:45"));
+        assert_eq!(mp3.archive.as_deref(), Some(Path::new("done.txt")));
+        assert!(Args::try_parse_from(["rjs", "--mp3", "--mp4", "link"]).is_err());
+        assert!(Args::try_parse_from(["rjs", "--audio", "--mp4", "link"]).is_err());
+        assert!(Args::try_parse_from(["rjs", "--mp4", "link"]).unwrap().mp4);
+    }
+
+    #[test]
+    fn archive_persists_and_deduplicates_keys() {
+        let path =
+            std::env::temp_dir().join(format!("rjs-archive-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut a = Archive::load(&path).unwrap();
+        assert!(!a.contains("youtube:abc"));
+        a.record("youtube:abc".into()).unwrap();
+        a.record("youtube:abc".into()).unwrap();
+        assert!(a.contains("youtube:abc"));
+        let b = Archive::load(&path).unwrap();
+        assert!(b.contains("youtube:abc"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 }
