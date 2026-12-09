@@ -10,7 +10,9 @@ use regex::Regex;
 use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 
-use super::{dimension, number, segment_after, text, title_from_caption, unique_ids};
+use super::{
+    dimension, number, segment_after, text, title_from_caption, unescape_html, unique_ids,
+};
 use crate::error::fail;
 use crate::{Client, Format, Media, MediaKind, Platform, Result};
 
@@ -32,6 +34,13 @@ static REPRESENTATION: LazyLock<Regex> =
 static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(\w+)="([^"]*)""#).unwrap());
 static BASE_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<BaseURL>([^<]+)</BaseURL>").unwrap());
+static EMBED_CONTEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""contextJSON":"((?:\\.|[^"\\])*)""#).unwrap());
+static EMBED_VIDEO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"<video\b[^>]*\bsrc="([^"]+)""#).unwrap());
+static EMBED_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<img\b[^>]*class="[^"]*EmbeddedMediaImage[^"]*"[^>]*\bsrc="([^"]+)""#).unwrap()
+});
 
 pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
     let mut url = url.clone();
@@ -228,20 +237,104 @@ async fn stories(client: &Client, which: Stories) -> Result<Vec<Media>> {
 async fn logged_out(client: &Client, code: &str) -> Result<Vec<Media>> {
     let site = Url::parse("https://www.instagram.com/").expect("valid URL");
     if client.cookie(&site, "csrftoken").is_none() {
-        client.page(site.as_str()).await?;
+        let _ = client.page(site.as_str()).await;
     }
     let post_url = format!("https://www.instagram.com/p/{code}/");
-    let page = client.page(&post_url).await?;
-    if page.url.path().starts_with("/accounts/login") {
-        return Err(fail(Platform::Instagram, NEEDS_LOGIN));
-    }
-    if let Some(post) = embedded_post(&page.html) {
-        let media = parse_api_item(&post, code);
-        if !media.is_empty() {
-            return Ok(media);
+    let primary = match client.page(&post_url).await {
+        Ok(page) if !page.url.path().starts_with("/accounts/login") => {
+            if let Some(post) = embedded_post(&page.html) {
+                let media = parse_api_item(&post, code);
+                if !media.is_empty() {
+                    return Ok(media);
+                }
+            }
+            graphql_post(client, code, &post_url, &page.html).await
+        }
+        Ok(_) => Err(fail(Platform::Instagram, NEEDS_LOGIN)),
+        Err(err) => Err(err),
+    };
+    match primary {
+        Ok(media) if !media.is_empty() => Ok(media),
+        first => {
+            if let Ok(media) = embed_captioned(client, code).await
+                && !media.is_empty()
+            {
+                return Ok(media);
+            }
+            first
         }
     }
-    graphql_post(client, code, &post_url, &page.html).await
+}
+
+/// Official public embed page for a post, which still serves public media when
+/// datacenter IPs hit a login redirect on the main post page.
+async fn embed_captioned(client: &Client, code: &str) -> Result<Vec<Media>> {
+    let url = format!("https://www.instagram.com/p/{code}/embed/captioned/");
+    let resp = client
+        .http
+        .get(&url)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Sec-Fetch-Dest", "iframe")
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await?
+        .error_for_status()?;
+    let html = resp.text().await?;
+    Ok(parse_embed_html(&html, code))
+}
+
+fn parse_embed_html(html: &str, code: &str) -> Vec<Media> {
+    if let Some(cap) = EMBED_CONTEXT.captures(html)
+        && let Ok(raw) = serde_json::from_str::<String>(&format!("\"{}\"", &cap[1]))
+        && let Ok(ctx) = serde_json::from_str::<Value>(&raw)
+        && let Some(post) = ctx
+            .pointer("/gql_data/shortcode_media")
+            .filter(|v| v.is_object())
+    {
+        let media = parse_graphql_post(post, code);
+        if !media.is_empty() {
+            return media;
+        }
+    }
+    if let Some(cap) = EMBED_VIDEO.captures(html) {
+        let src = unescape_html(&cap[1]);
+        if src.starts_with("http") {
+            return vec![Media {
+                platform: Platform::Instagram,
+                kind: MediaKind::Video,
+                id: code.to_owned(),
+                title: None,
+                author: None,
+                thumbnail: None,
+                duration: None,
+                index: None,
+                formats: vec![Format::mp4("video", src)],
+                subtitles: Vec::new(),
+            }];
+        }
+    }
+    if let Some(cap) = EMBED_IMAGE.captures(html) {
+        let src = unescape_html(&cap[1]);
+        if src.starts_with("http") {
+            return vec![Media {
+                platform: Platform::Instagram,
+                kind: MediaKind::Image,
+                id: code.to_owned(),
+                title: None,
+                author: None,
+                thumbnail: Some(src.clone()),
+                duration: None,
+                index: None,
+                formats: vec![Format::image("orig", src)],
+                subtitles: Vec::new(),
+            }];
+        }
+    }
+    Vec::new()
 }
 
 /// Logged-out post pages carry the post in the media API's shape, deep inside one
@@ -697,5 +790,17 @@ mod tests {
         assert_eq!(media.len(), 2);
         assert_eq!(media[0].kind, MediaKind::Image);
         assert_eq!(media[1].formats[0].height, Some(1920));
+    }
+
+    #[test]
+    fn reads_public_embed_fallback() {
+        let html = r#"<img class="EmbeddedMediaImage" src="https://instagram.xx.fbcdn.net/v/p.jpg?a=1&amp;b=2" />"#;
+        let media = parse_embed_html(html, "xyz");
+        assert_eq!(media.len(), 1);
+        assert_eq!(media[0].kind, MediaKind::Image);
+        assert_eq!(
+            media[0].formats[0].url,
+            "https://instagram.xx.fbcdn.net/v/p.jpg?a=1&b=2"
+        );
     }
 }

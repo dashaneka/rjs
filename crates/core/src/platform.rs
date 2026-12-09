@@ -30,7 +30,17 @@ const DOMAINS: [(Platform, &[&str]); 14] = [
         Platform::YouTube,
         &["youtube.com", "youtu.be", "youtube-nocookie.com"],
     ),
-    (Platform::X, &["x.com", "twitter.com"]),
+    (
+        Platform::X,
+        &[
+            "x.com",
+            "twitter.com",
+            "fxtwitter.com",
+            "vxtwitter.com",
+            "fixupx.com",
+            "fixvx.com",
+        ],
+    ),
     (Platform::TikTok, &["tiktok.com"]),
     (Platform::Instagram, &["instagram.com", "instagr.am"]),
     (Platform::Facebook, &["facebook.com", "fb.watch", "fb.com"]),
@@ -170,6 +180,16 @@ mod tests {
     #[test]
     fn detects_platforms() {
         assert_eq!(detect("https://x.com/a/status/1"), Some(Platform::X));
+        assert_eq!(
+            detect("https://fxtwitter.com/a/status/1"),
+            Some(Platform::X)
+        );
+        assert_eq!(
+            detect("https://vxtwitter.com/a/status/1"),
+            Some(Platform::X)
+        );
+        assert_eq!(detect("https://fixupx.com/a/status/1"), Some(Platform::X));
+        assert_eq!(detect("https://fixvx.com/a/status/1"), Some(Platform::X));
         assert_eq!(detect("https://pin.it/abc"), Some(Platform::Pinterest));
         assert_eq!(
             detect("https://in.pinterest.com/pin/1/"),
