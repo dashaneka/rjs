@@ -14,7 +14,7 @@ use crate::{Client, Format, Media, MediaKind, Platform, Result};
 static SOURCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"setVideo(UrlLow|UrlHigh|HLS)\(\s*["']([^"']+)["']"#).unwrap());
 static SETTING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"set(VideoTitle|ThumbUrl169|ThumbUrl)\(\s*["']([^"']+)["']"#).unwrap()
+    Regex::new(r#"set(VideoTitle|ThumbUrl169|ThumbUrl|UploaderName)\(\s*["']([^"']+)["']"#).unwrap()
 });
 static ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?s)<h1 class="inlineError">(.+?)</h1>"#).unwrap());
@@ -68,7 +68,7 @@ pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> R
         kind: MediaKind::Video,
         id,
         title: meta(html, "og:title").or_else(|| setting("VideoTitle")),
-        author: None,
+        author: setting("UploaderName").filter(|s| !s.is_empty()),
         thumbnail: setting("ThumbUrl169").or_else(|| setting("ThumbUrl")),
         duration: meta(html, "og:duration").and_then(|d| d.parse().ok()),
         index: None,
@@ -77,8 +77,14 @@ pub(super) async fn extract(client: &Client, url: &Url, platform: Platform) -> R
     }])
 }
 
-/// XVideos: `/video.<id>/<title>` (or older `/video<id>/`); XNXX: `/video-<id>/<title>`.
+/// XVideos: `/video.<id>/<title>`, `/video<id>/`, or `/embedframe/<id>`;
+/// XNXX: `/video-<id>/<title>` or `/embedframe/<id>`.
 fn video_id(url: &Url) -> Option<String> {
+    if let Some(id) = super::segment_after(url, &["embedframe"])
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Some(id.to_owned());
+    }
     let segment = url.path_segments()?.find(|s| s.starts_with("video"))?;
     let id = segment
         .trim_start_matches("video")
@@ -104,6 +110,10 @@ mod tests {
         assert_eq!(
             id("https://www.xnxx.com/video-55awb78/skyrim").as_deref(),
             Some("55awb78")
+        );
+        assert_eq!(
+            id("https://www.xvideos.com/embedframe/ucuvbkfda4e").as_deref(),
+            Some("ucuvbkfda4e")
         );
         assert_eq!(id("https://www.xnxx.com/search/x"), None);
     }

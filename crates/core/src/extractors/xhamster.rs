@@ -1,13 +1,15 @@
 //! xHamster: the page's `window.initials` JSON lists HLS playlists whose links
 //! are scrambled with one of a few simple number generators.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use futures_util::future::join_all;
 use regex::Regex;
 use reqwest::Url;
 use serde_json::Value;
 
-use super::{number, segment_after, text, unescape_html, with_referer};
+use super::{number, segment_after, text, unescape_html, unique_ids, with_referer};
 use crate::download::hls;
 use crate::error::fail;
 use crate::{Client, Media, MediaKind, Platform, Result};
@@ -40,17 +42,29 @@ pub(super) async fn extract(client: &Client, url: &Url) -> Result<Vec<Media>> {
         .ok_or_else(|| fail(Platform::XHamster, "couldn't find the video on the page"))?;
 
     // The site's single-file MP4 links are refused by its servers, so only HLS is used.
+    // Fetch all codec playlists concurrently (e.g. h264 + h265 + av1) so 4K streams
+    // offered only in AV1/HEVC are not hidden behind a lower-res H.264 playlist.
     let referer = page.url.to_string();
     let headers = vec![("Referer".to_owned(), referer.clone())];
+    let links = playlist_links(&initials["xplayerSettings"]["sources"]);
+    let headers_ref = &headers;
+    let resolved = join_all(
+        links
+            .iter()
+            .take(4)
+            .map(|link| async move { hls::formats(client, link, headers_ref).await.ok() }),
+    )
+    .await;
     let mut formats = Vec::new();
-    for link in playlist_links(&initials["xplayerSettings"]["sources"]) {
-        if let Ok(found) = hls::formats(client, &link, &headers).await
-            && !found.is_empty()
-        {
-            formats = found;
-            break;
+    let mut seen_urls = HashSet::new();
+    for list in resolved.into_iter().flatten() {
+        for format in list {
+            if seen_urls.insert(format.url.clone()) {
+                formats.push(format);
+            }
         }
     }
+    unique_ids(&mut formats);
     if formats.is_empty() {
         return Err(fail(Platform::XHamster, "no video found on the page"));
     }
@@ -115,11 +129,11 @@ fn playlist_links(sources: &Value) -> Vec<String> {
     links
 }
 
-/// `/videos/<title>-<id>` or `/movies/<id>/<title>.html`.
+/// `/videos/<title>-<id>`, `/movies/<id>/<title>.html`, or `/embed/<id>`.
 fn video_id(url: &Url) -> Option<String> {
     let id = match segment_after(url, &["videos"]) {
         Some(slug) => slug.rsplit('-').next()?,
-        None => segment_after(url, &["movies"])?,
+        None => segment_after(url, &["movies", "embed"])?,
     };
     Some(id.to_owned()).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
@@ -313,6 +327,10 @@ mod tests {
         assert_eq!(
             id("https://xhamster.com/movies/2221348/title.html").as_deref(),
             Some("2221348")
+        );
+        assert_eq!(
+            id("https://xhamster42.com/embed/xhm3rQT").as_deref(),
+            Some("xhm3rQT")
         );
     }
 }

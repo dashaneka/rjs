@@ -73,7 +73,7 @@ const DOMAINS: [(Platform, &[&str]); 14] = [
         Platform::XVideos,
         &["xvideos.com", "xvideos2.com", "xvideos.es"],
     ),
-    (Platform::Xnxx, &["xnxx.com"]),
+    (Platform::Xnxx, &["xnxx.com", "xnxx2.com", "xnxx3.com"]),
     (
         Platform::XHamster,
         &[
@@ -81,8 +81,12 @@ const DOMAINS: [(Platform, &[&str]); 14] = [
             "xhamster.desi",
             "xhamster2.com",
             "xhamster3.com",
+            "xhamster19.com",
+            "xhamster42.com",
             "xhday.com",
             "xhvid.com",
+            "xhaccess.com",
+            "xhchannel.com",
         ],
     ),
     (Platform::SpankBang, &["spankbang.com"]),

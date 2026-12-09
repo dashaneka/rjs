@@ -259,6 +259,8 @@ mod hidden_name {
         "xvideos.es",
         "xvideos-cdn.com",
         "xnxx.com",
+        "xnxx2.com",
+        "xnxx3.com",
         "xnxx-cdn.com",
     ];
 
