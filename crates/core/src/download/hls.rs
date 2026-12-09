@@ -14,7 +14,7 @@ use reqwest::header::{HeaderMap, RANGE};
 use tokio::fs::{self, File};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
-use super::{DownloadOptions, Progress, RETRIES, header_map, part_path, run_ffmpeg};
+use super::{ClipRange, DownloadOptions, Progress, RETRIES, header_map, part_path, run_ffmpeg};
 use crate::{Client, Error, Format, Result};
 
 type Decryptor = cbc::Decryptor<aes::Aes128>;
@@ -38,8 +38,11 @@ pub(crate) async fn formats(
     Ok(formats)
 }
 
-/// Downloads `format` to `dest` and returns where it ended up: an MP4 when
-/// ffmpeg is installed to rewrap the pieces, otherwise a `.ts` file next to it.
+/// Downloads `format` to `dest` and returns `(path, clip_offset_secs)`.
+/// When `options.clip` is set and the playlist includes `#EXTINF` durations, only
+/// the segments overlapping the requested range are fetched, and `clip_offset_secs`
+/// reports the start timestamp of the first downloaded segment so the caller can
+/// adjust its local ffmpeg trim.
 pub(super) async fn download(
     client: &Client,
     format: &Format,
@@ -47,7 +50,7 @@ pub(super) async fn download(
     label: &str,
     options: &DownloadOptions,
     progress: &dyn Progress,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, f64)> {
     let headers = super::request_headers(format);
     progress.phase("reading playlist…");
     let (mut base, mut text) = fetch_playlist(client, &format.url, &headers).await?;
@@ -61,10 +64,15 @@ pub(super) async fn download(
     {
         (base, text) = fetch_playlist(client, &best.url, &headers).await?;
     }
-    let playlist = parse_media(&text, &base)?;
+    let mut playlist = parse_media(&text, &base)?;
     if playlist.segments.is_empty() {
         return Err(Error::Stream("the video's playlist is empty".into()));
     }
+
+    let clip_offset = match options.clip {
+        Some(clip) => slice_for_clip(&mut playlist, clip),
+        None => 0.0,
+    };
 
     let unique_key_urls: Vec<Url> = {
         let mut seen = HashSet::new();
@@ -106,7 +114,7 @@ pub(super) async fn download(
     // Pieces with an init section are already MP4 fragments.
     if playlist.has_init {
         fs::rename(&part, dest).await?;
-        return Ok(dest.to_path_buf());
+        return Ok((dest.to_path_buf(), clip_offset));
     }
     progress.phase("packaging into MP4…");
     let remuxed = if format.has_audio {
@@ -130,11 +138,67 @@ pub(super) async fn download(
     };
     if remuxed {
         fs::remove_file(&part).await?;
-        return Ok(dest.to_path_buf());
+        return Ok((dest.to_path_buf(), clip_offset));
     }
     let ts = dest.with_extension("ts");
     fs::rename(&part, &ts).await?;
-    Ok(ts)
+    Ok((ts, clip_offset))
+}
+
+/// Retains only the segments overlapping `clip` (plus init maps and a 1-second
+/// keyframe margin) when every media segment has an `#EXTINF` duration.
+/// Returns the start timestamp of the first kept media segment.
+fn slice_for_clip(playlist: &mut Playlist, clip: ClipRange) -> f64 {
+    let media_count = playlist.segments.iter().filter(|s| !s.is_init).count();
+    if media_count == 0
+        || !playlist
+            .segments
+            .iter()
+            .filter(|s| !s.is_init)
+            .all(|s| s.duration.is_some_and(|d| d > 0.0))
+    {
+        return 0.0;
+    }
+
+    let wanted_start = clip.start.map(|s| (s - 1.0).max(0.0));
+    let wanted_end = clip.end.map(|e| e + 1.0);
+    let mut kept = Vec::new();
+    let mut active_init: Option<Segment> = None;
+    let mut pushed_init = false;
+    let mut t = 0.0f64;
+    let mut first_kept_time: Option<f64> = None;
+
+    for seg in &playlist.segments {
+        if seg.is_init {
+            active_init = Some(seg.clone());
+            pushed_init = false;
+            continue;
+        }
+        let dur = seg.duration.unwrap_or(0.0);
+        let seg_start = t;
+        let seg_end = t + dur;
+        t = seg_end;
+
+        let after_start = wanted_start.is_none_or(|s| seg_end > s);
+        let before_end = wanted_end.is_none_or(|e| seg_start < e);
+        if after_start && before_end {
+            if !pushed_init && let Some(init) = &active_init {
+                kept.push(init.clone());
+                pushed_init = true;
+            }
+            if first_kept_time.is_none() {
+                first_kept_time = Some(seg_start);
+            }
+            kept.push(seg.clone());
+        }
+    }
+
+    if kept.iter().any(|s| !s.is_init) {
+        playlist.segments = kept;
+        first_kept_time.unwrap_or(0.0)
+    } else {
+        0.0
+    }
 }
 
 async fn fetch_playlist(client: &Client, url: &str, headers: &HeaderMap) -> Result<(Url, String)> {
@@ -346,12 +410,15 @@ struct Playlist {
     segments: Vec<Segment>,
 }
 
+#[derive(Clone)]
 struct Segment {
     url: Url,
     /// Bytes `start..=end` of `url`, when pieces are parts of one file.
     range: Option<(u64, u64)>,
     key: Option<Key>,
     sequence: u64,
+    duration: Option<f64>,
+    is_init: bool,
 }
 
 #[derive(Clone)]
@@ -369,6 +436,7 @@ fn parse_media(text: &str, base: &Url) -> Result<Playlist> {
     let mut sequence = 0;
     let mut key = None;
     let mut pending_range = None;
+    let mut pending_duration: Option<f64> = None;
     // Where the previous byte range ended, for ranges that continue from it.
     let mut last_end: Option<(Url, u64)> = None;
 
@@ -430,7 +498,15 @@ fn parse_media(text: &str, base: &Url) -> Result<Playlist> {
                 range,
                 key: key.clone(),
                 sequence: 0,
+                duration: None,
+                is_init: true,
             });
+        } else if let Some(value) = line.strip_prefix("#EXTINF:") {
+            let secs = value.split(',').next().unwrap_or("").trim();
+            pending_duration = secs
+                .parse::<f64>()
+                .ok()
+                .filter(|d| d.is_finite() && *d > 0.0);
         } else if let Some(value) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             pending_range = Some(parse_range(value).ok_or_else(|| bad("an invalid byte range"))?);
         } else if !line.is_empty() && !line.starts_with('#') {
@@ -459,6 +535,8 @@ fn parse_media(text: &str, base: &Url) -> Result<Playlist> {
                 range,
                 key: key.clone(),
                 sequence,
+                duration: pending_duration.take(),
+                is_init: false,
             });
             sequence = sequence
                 .checked_add(1)
@@ -645,6 +723,8 @@ mod tests {
                 iv: None,
             }),
             sequence: 3,
+            duration: None,
+            is_init: false,
         };
         let mut data = encrypted;
         let k = segment.key.as_ref().unwrap();
@@ -663,5 +743,30 @@ mod tests {
         );
         assert_eq!(a["URI"], "https://k/a,b");
         assert_eq!(parse_iv(&a["IV"]).unwrap()[15], 1);
+    }
+
+    #[test]
+    fn slices_hls_segments_to_requested_clip() {
+        let text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+            #EXTINF:5.0,\ns0.m4s\n\
+            #EXTINF:5.0,\ns1.m4s\n\
+            #EXTINF:5.0,\ns2.m4s\n\
+            #EXTINF:5.0,\ns3.m4s\n\
+            #EXTINF:5.0,\ns4.m4s\n";
+        let mut playlist = parse_media(text, &base()).unwrap();
+        let offset = slice_for_clip(
+            &mut playlist,
+            ClipRange {
+                start: Some(11.0),
+                end: Some(18.0),
+            },
+        );
+        assert_eq!(offset, 10.0);
+        let names: Vec<_> = playlist
+            .segments
+            .iter()
+            .map(|s| s.url.path().rsplit('/').next().unwrap())
+            .collect();
+        assert_eq!(names, ["init.mp4", "s2.m4s", "s3.m4s"]);
     }
 }

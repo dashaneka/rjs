@@ -447,54 +447,147 @@ impl Session {
 
         let dir = safe_profile_dir(&self.args.output, &profile.username);
         create_dir(&dir)?;
-        if let Some(avatar) = profile.avatar.take() {
-            self.save(&avatar, "avatar", &dir).await;
-        }
 
         let limit = self.args.limit.unwrap_or(usize::MAX);
-        let mut posts = 0;
-        let mut last_post = None;
-        'pages: loop {
-            if posts >= limit {
-                break;
-            }
-            let message = if is_youtube {
-                format!("Resolving videos ({}+)…", posts + 1)
-            } else if posts == 0 {
-                "Fetching the first batch of posts…".into()
-            } else {
-                "Flipping to the next page…".into()
-            };
-            let spin = ui::Spinner::new(&message, self.args.quiet);
-            let page = profile.next_page(&self.client).await?;
-            drop(spin);
-            let Some(page) = page else {
-                break;
-            };
-            let mut batch = Vec::new();
-            let mut hit_limit = false;
-            for media in page {
-                // Slideshow pictures share their post's ID prefix and count as one post.
-                let post = media.id.split('_').next().map(str::to_owned);
-                if post != last_post {
-                    if posts == limit {
-                        hit_limit = true;
+        let jobs = self.effective_jobs();
+        let mut posts = 0usize;
+
+        if jobs > 1 {
+            // True streaming producer-consumer pipeline: pages prefetch while `jobs`
+            // workers pull the next item the millisecond a download slot frees up.
+            let multi = Arc::new(MultiProgress::new());
+            let (tx, rx) = tokio::sync::mpsc::channel::<(Media, String)>(jobs * 2);
+            let rx = Arc::new(tokio::sync::Mutex::new(rx));
+
+            let client_ref = &self.client;
+            let options_ref = &self.options;
+            let archive_ref = self.archive.as_ref();
+            let dir_ref = &dir;
+            let subs_ref = self.args.subs.as_deref();
+            let embed = self.args.embed;
+            let quiet = self.args.quiet;
+
+            let producer = async {
+                let mut produced = 0usize;
+                if let Some(avatar) = profile.avatar.take() {
+                    let _ = tx.send((avatar, "avatar".into())).await;
+                }
+                let mut last_post = None;
+                let mut page_err: Option<rjs_core::Error> = None;
+                'pages: loop {
+                    if produced >= limit {
                         break;
                     }
-                    posts += 1;
-                    last_post = post;
+                    let page = match profile.next_page(client_ref).await {
+                        Ok(Some(page)) => page,
+                        Ok(None) => break,
+                        Err(e) => {
+                            page_err = Some(e);
+                            break;
+                        }
+                    };
+                    for media in page {
+                        let post = media.id.split('_').next().map(str::to_owned);
+                        if post != last_post {
+                            if produced == limit {
+                                break 'pages;
+                            }
+                            produced += 1;
+                            last_post = post;
+                        }
+                        let label = format!("{} {produced}", ui::item_label(&media, 1, 1));
+                        if tx.send((media, label)).await.is_err() {
+                            break 'pages;
+                        }
+                    }
+                    if produced >= limit {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                let label = format!("{} {posts}", ui::item_label(&media, 1, 1));
-                batch.push((media, label));
+                drop(tx);
+                (produced, page_err)
+            };
+
+            let consumers = futures_util::future::join_all((0..jobs).map(|_| {
+                let rx = Arc::clone(&rx);
+                let multi = Arc::clone(&multi);
+                async move {
+                    let mut totals = ui::Totals::default();
+                    loop {
+                        let next = { rx.lock().await.recv().await };
+                        let Some((media, label)) = next else {
+                            break;
+                        };
+                        let d = download_item_in_multi(
+                            client_ref,
+                            &media,
+                            label,
+                            dir_ref,
+                            options_ref,
+                            subs_ref,
+                            embed,
+                            quiet,
+                            &multi,
+                            archive_ref,
+                        )
+                        .await;
+                        totals.saved += d.saved;
+                        totals.skipped += d.skipped;
+                        totals.failed += d.failed;
+                        totals.bytes += d.bytes;
+                    }
+                    totals
+                }
+            }));
+
+            let ((produced, page_err), worker_totals) = tokio::join!(producer, consumers);
+            posts = produced;
+            for d in worker_totals {
+                self.totals.saved += d.saved;
+                self.totals.skipped += d.skipped;
+                self.totals.failed += d.failed;
+                self.totals.bytes += d.bytes;
             }
-            if !batch.is_empty() {
-                self.save_batch(batch, &dir).await;
+            if let Some(e) = page_err {
+                return Err(e);
             }
-            if hit_limit {
-                break 'pages;
+        } else {
+            if let Some(avatar) = profile.avatar.take() {
+                self.save(&avatar, "avatar", &dir).await;
             }
-            // Be gentle with the site between pages.
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let mut last_post = None;
+            'pages: loop {
+                if posts >= limit {
+                    break;
+                }
+                let message = if is_youtube {
+                    format!("Resolving videos ({}+)…", posts + 1)
+                } else if posts == 0 {
+                    "Fetching the first batch of posts…".into()
+                } else {
+                    "Flipping to the next page…".into()
+                };
+                let spin = ui::Spinner::new(&message, self.args.quiet);
+                let page = profile.next_page(&self.client).await?;
+                drop(spin);
+                let Some(page) = page else {
+                    break;
+                };
+                for media in page {
+                    let post = media.id.split('_').next().map(str::to_owned);
+                    if post != last_post {
+                        if posts == limit {
+                            break 'pages;
+                        }
+                        posts += 1;
+                        last_post = post;
+                    }
+                    let label = format!("{} {posts}", ui::item_label(&media, 1, 1));
+                    self.save(&media, &label, &dir).await;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
         }
 
         if posts == 0 && !self.args.quiet {
@@ -543,94 +636,19 @@ impl Session {
                 let dir = dir_buf.clone();
                 let subs = subs.clone();
                 async move {
-                    let mut delta = ui::Totals::default();
-                    let archive_key = Archive::key(&media);
-                    if options.skip_existing
-                        && archive
-                            .as_ref()
-                            .is_some_and(|a| a.lock().expect("archive lock").contains(&archive_key))
-                    {
-                        if !quiet {
-                            let _ = multi.println(ui::skipped_archive_line(&label, &archive_key));
-                        }
-                        delta.skipped += 1;
-                        return delta;
-                    }
-                    let format = match media.select(options.format.as_deref()) {
-                        Ok(Selection::Single(f)) | Ok(Selection::Merge { video: f, .. }) => {
-                            Some(f.clone())
-                        }
-                        Err(_) => None,
-                    };
-                    let row_label = if options.audio_only
-                        || options.mp3
-                        || format.as_ref().is_some_and(|f| f.has_audio && !f.has_video)
-                    {
-                        "audio".to_owned()
-                    } else {
-                        label
-                    };
-                    let bar = ui::Bar::in_multi(Some(&multi), &row_label, quiet);
-                    let result =
-                        rjs_core::download_media(&client, &media, &dir, &options, &bar).await;
-                    bar.clear();
-                    match result {
-                        Ok(saved) if saved.skipped => {
-                            if !quiet {
-                                let _ = multi.println(ui::skipped_line(&row_label, &saved.path));
-                            }
-                            delta.skipped += 1;
-                            if let Some(a) = &archive {
-                                let _ = a.lock().expect("archive lock").record(archive_key);
-                            }
-                            download_subtitles_for(
-                                &client,
-                                &media,
-                                &saved.path,
-                                subs.as_deref(),
-                                options.skip_existing,
-                                embed,
-                                quiet,
-                                Some(&multi),
-                                &mut delta,
-                            )
-                            .await;
-                        }
-                        Ok(saved) => {
-                            download_subtitles_for(
-                                &client,
-                                &media,
-                                &saved.path,
-                                subs.as_deref(),
-                                options.skip_existing,
-                                embed,
-                                quiet,
-                                Some(&multi),
-                                &mut delta,
-                            )
-                            .await;
-                            let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
-                            let actual_format = bar.format().or(format);
-                            if !quiet {
-                                let _ = multi.println(ui::saved_line(
-                                    &row_label,
-                                    actual_format.as_ref(),
-                                    bytes,
-                                    &saved.path,
-                                ));
-                            }
-                            delta.saved += 1;
-                            delta.bytes += bytes;
-                            if let Some(a) = &archive {
-                                let _ = a.lock().expect("archive lock").record(archive_key);
-                            }
-                        }
-                        Err(e) => {
-                            let _ = multi.println(ui::item_failed_line(&row_label, &e));
-                            delta.failed += 1;
-                        }
-                    }
-                    delta
+                    download_item_in_multi(
+                        &client,
+                        &media,
+                        label,
+                        &dir,
+                        &options,
+                        subs.as_deref(),
+                        embed,
+                        quiet,
+                        &multi,
+                        archive.as_ref(),
+                    )
+                    .await
                 }
             })
             .buffer_unordered(jobs)
@@ -752,6 +770,104 @@ impl Session {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_item_in_multi(
+    client: &Client,
+    media: &Media,
+    label: String,
+    dir: &Path,
+    options: &DownloadOptions,
+    subs: Option<&str>,
+    embed: bool,
+    quiet: bool,
+    multi: &MultiProgress,
+    archive: Option<&Arc<Mutex<Archive>>>,
+) -> ui::Totals {
+    let mut delta = ui::Totals::default();
+    let archive_key = Archive::key(media);
+    if options.skip_existing
+        && archive.is_some_and(|a| a.lock().expect("archive lock").contains(&archive_key))
+    {
+        if !quiet {
+            let _ = multi.println(ui::skipped_archive_line(&label, &archive_key));
+        }
+        delta.skipped += 1;
+        return delta;
+    }
+    let format = match media.select(options.format.as_deref()) {
+        Ok(Selection::Single(f)) | Ok(Selection::Merge { video: f, .. }) => Some(f.clone()),
+        Err(_) => None,
+    };
+    let row_label = if options.audio_only
+        || options.mp3
+        || format.as_ref().is_some_and(|f| f.has_audio && !f.has_video)
+    {
+        "audio".to_owned()
+    } else {
+        label
+    };
+    let bar = ui::Bar::in_multi(Some(multi), &row_label, quiet);
+    let result = rjs_core::download_media(client, media, dir, options, &bar).await;
+    bar.clear();
+    match result {
+        Ok(saved) if saved.skipped => {
+            if !quiet {
+                let _ = multi.println(ui::skipped_line(&row_label, &saved.path));
+            }
+            delta.skipped += 1;
+            if let Some(a) = archive {
+                let _ = a.lock().expect("archive lock").record(archive_key);
+            }
+            download_subtitles_for(
+                client,
+                media,
+                &saved.path,
+                subs,
+                options.skip_existing,
+                embed,
+                quiet,
+                Some(multi),
+                &mut delta,
+            )
+            .await;
+        }
+        Ok(saved) => {
+            download_subtitles_for(
+                client,
+                media,
+                &saved.path,
+                subs,
+                options.skip_existing,
+                embed,
+                quiet,
+                Some(multi),
+                &mut delta,
+            )
+            .await;
+            let bytes = std::fs::metadata(&saved.path).map_or(0, |m| m.len());
+            let actual_format = bar.format().or(format);
+            if !quiet {
+                let _ = multi.println(ui::saved_line(
+                    &row_label,
+                    actual_format.as_ref(),
+                    bytes,
+                    &saved.path,
+                ));
+            }
+            delta.saved += 1;
+            delta.bytes += bytes;
+            if let Some(a) = archive {
+                let _ = a.lock().expect("archive lock").record(archive_key);
+            }
+        }
+        Err(e) => {
+            let _ = multi.println(ui::item_failed_line(&row_label, &e));
+            delta.failed += 1;
+        }
+    }
+    delta
 }
 
 #[allow(clippy::too_many_arguments)]

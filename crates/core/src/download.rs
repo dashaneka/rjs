@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::try_join_all;
@@ -293,12 +293,36 @@ pub async fn download_media(
         ensure_ffmpeg().await?;
     }
 
+    // Fast path: when --clip is requested on direct HTTP stream(s), let ffmpeg
+    // range-seek directly over HTTP so we only fetch the clipped seconds instead
+    // of downloading the entire video first. Falls back automatically on error.
+    if let Some(clip) = options.clip
+        && media.kind == MediaKind::Video
+        && try_remote_clip(
+            client,
+            media,
+            selection,
+            clip,
+            &dest,
+            options,
+            needs_extract_audio,
+            progress,
+        )
+        .await
+    {
+        return Ok(Saved {
+            path: dest,
+            skipped: false,
+        });
+    }
+
     let raw_dest = if final_ext == raw_ext {
         dest.clone()
     } else {
         dest.with_extension(format!("raw.{raw_ext}"))
     };
 
+    let mut post_options = options.clone();
     let mut path = match selection {
         Selection::Single(format) => {
             let label = if format.has_audio && !format.has_video {
@@ -306,10 +330,59 @@ pub async fn download_media(
             } else {
                 media.kind.name()
             };
-            download_single(client, media, format, &raw_dest, label, options, progress).await?
+            let (saved_path, clip_offset) =
+                download_single(client, media, format, &raw_dest, label, options, progress).await?;
+            if clip_offset > 0.0
+                && let Some(clip) = post_options.clip.as_mut()
+            {
+                clip.start = clip.start.map(|s| (s - clip_offset).max(0.0));
+                clip.end = clip.end.map(|e| (e - clip_offset).max(0.1));
+            }
+            saved_path
         }
         Selection::Merge { video, audio } => {
             ensure_ffmpeg().await?;
+            // When clipping a YouTube video, prefer HLS siblings at the exact same
+            // resolution so native Rust HLS slicing fetches only the 3-5 clipped
+            // segments instead of downloading hundreds of megabytes.
+            let (video, audio) =
+                if options.clip.is_some() && media.platform == crate::Platform::YouTube {
+                    let hls_video = if video.protocol == Protocol::Hls {
+                        video
+                    } else {
+                        media
+                            .formats
+                            .iter()
+                            .filter(|f| {
+                                f.protocol == Protocol::Hls
+                                    && f.has_video
+                                    && !f.has_audio
+                                    && video.width.is_some()
+                                    && f.width == video.width
+                                    && f.height == video.height
+                            })
+                            .max_by_key(|f| f.bitrate.unwrap_or(0))
+                            .unwrap_or(video)
+                    };
+                    let hls_audio = if hls_video.protocol == Protocol::Hls {
+                        media
+                            .formats
+                            .iter()
+                            .filter(|f| {
+                                f.protocol == Protocol::Hls
+                                    && f.has_audio
+                                    && !f.has_video
+                                    && f.audio_language == audio.audio_language
+                            })
+                            .max_by_key(|f| (f.audio_default, f.bitrate.unwrap_or(0)))
+                            .unwrap_or(audio)
+                    } else {
+                        audio
+                    };
+                    (hls_video, hls_audio)
+                } else {
+                    (video, audio)
+                };
             let video_path = raw_dest.with_extension(format!("video.{}", video.ext));
             let audio_path = raw_dest.with_extension(format!("audio.{}", audio.ext));
             let download_result = if video.protocol == Protocol::Hls {
@@ -342,7 +415,7 @@ pub async fn download_media(
                     download_single(client, media, audio, &audio_path, "audio", options, &ap),
                 )
             };
-            let (video_path, audio_path) = match download_result {
+            let ((video_path, v_off), (audio_path, a_off)) = match download_result {
                 Ok(paths) => paths,
                 Err(e) => {
                     let _ = fs::remove_file(&video_path).await;
@@ -351,7 +424,14 @@ pub async fn download_media(
                 }
             };
             progress.phase("stitching video & soundtrack…");
-            let merged = merge(&video_path, &audio_path, &raw_dest).await;
+            let merged = if let Some(clip) = options.clip
+                && (v_off > 0.0 || a_off > 0.0)
+            {
+                post_options.clip = None;
+                merge_clipped(&video_path, v_off, &audio_path, a_off, clip, &raw_dest).await
+            } else {
+                merge(&video_path, &audio_path, &raw_dest).await
+            };
             let _ = fs::remove_file(&video_path).await;
             let _ = fs::remove_file(&audio_path).await;
             if let Err(e) = merged {
@@ -362,13 +442,19 @@ pub async fn download_media(
         }
     };
 
-    if needs_post {
+    let needs_post_after = media.kind == MediaKind::Video
+        && (post_options.mp3
+            || needs_extract_audio
+            || (post_options.mp4 && raw_ext != "mp4")
+            || post_options.clip.is_some()
+            || post_options.embed_metadata);
+    if needs_post_after {
         let post_result = post_process(
             client,
             media,
             &path,
             &dest,
-            options,
+            &post_options,
             needs_extract_audio,
             progress,
         )
@@ -385,12 +471,315 @@ pub async fn download_media(
                 return Err(e);
             }
         }
+    } else if path != dest {
+        fs::rename(&path, &dest).await?;
+        path = dest;
     }
 
     Ok(Saved {
         path,
         skipped: false,
     })
+}
+
+/// Resolves direct HTTP format(s) suitable for remote HTTP range-seeking with ffmpeg.
+/// If a YouTube HLS format was selected (e.g. `hls-628`), substitutes the direct HTTP
+/// sibling at the exact same resolution so remote seeking avoids downloading every segment.
+fn resolve_http_clip_inputs<'a>(
+    media: &'a Media,
+    selection: Selection<'a>,
+    explicit_format: Option<&str>,
+) -> Option<(Vec<&'a Format>, bool)> {
+    // YouTube's googlevideo returns 200 OK to ffmpeg's open-ended Range: bytes=0-,
+    // causing ffmpeg to soft-drain tens of MB. YouTube instead uses our native Rust
+    // HLS segment slicer which downloads only the 3-5 clipped segments over HTTP/2.
+    if media.platform == crate::Platform::YouTube {
+        return None;
+    }
+    let find_http_video = |f: &'a Format| -> Option<&'a Format> {
+        if f.protocol == Protocol::Http {
+            return Some(f);
+        }
+        if explicit_format.is_some_and(|w| w.trim().eq_ignore_ascii_case(&f.id)) {
+            return None;
+        }
+        media
+            .formats
+            .iter()
+            .filter(|cand| {
+                cand.protocol == Protocol::Http
+                    && cand.has_video == f.has_video
+                    && cand.has_audio == f.has_audio
+                    && f.width.is_some()
+                    && f.height.is_some()
+                    && cand.width == f.width
+                    && cand.height == f.height
+            })
+            .max_by_key(|cand| cand.bitrate.unwrap_or(0))
+    };
+    let find_http_audio = |f: &'a Format| -> Option<&'a Format> {
+        if f.protocol == Protocol::Http {
+            return Some(f);
+        }
+        media
+            .formats
+            .iter()
+            .filter(|cand| {
+                cand.protocol == Protocol::Http
+                    && !cand.has_video
+                    && cand.has_audio
+                    && cand.audio_language == f.audio_language
+            })
+            .max_by_key(|cand| (cand.audio_default, cand.bitrate.unwrap_or(0)))
+    };
+
+    match selection {
+        Selection::Single(f) => Some((vec![find_http_video(f)?], false)),
+        Selection::Merge { video, audio } => {
+            Some((vec![find_http_video(video)?, find_http_audio(audio)?], true))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_remote_clip(
+    client: &Client,
+    media: &Media,
+    selection: Selection<'_>,
+    clip: ClipRange,
+    dest: &Path,
+    options: &DownloadOptions,
+    needs_extract_audio: bool,
+    progress: &dyn Progress,
+) -> bool {
+    let Some((inputs, is_merge)) =
+        resolve_http_clip_inputs(media, selection, options.format.as_deref())
+    else {
+        return false;
+    };
+    let mut thumb_path: Option<PathBuf> = None;
+    if options.embed_metadata
+        && let Some(thumb_url) = media.thumbnail.as_deref()
+        && let Ok(resp) = client.http_for(thumb_url).get(thumb_url).send().await
+        && let Ok(resp) = resp.error_for_status()
+        && let Ok(bytes) = resp.bytes().await
+        && !bytes.is_empty()
+        && !looks_like_error_page(&bytes[..bytes.len().min(512)])
+    {
+        let tmp = dest.with_extension("rjs-thumb.jpg");
+        if fs::write(&tmp, &bytes).await.is_ok() {
+            thumb_path = Some(tmp);
+        }
+    }
+
+    progress.phase("seeking clip directly over HTTP…");
+    let ok = match run_remote_clip_ffmpeg(
+        media,
+        &inputs,
+        is_merge,
+        clip,
+        dest,
+        options,
+        needs_extract_audio,
+        thumb_path.as_deref(),
+        false,
+    )
+    .await
+    {
+        Ok(()) => true,
+        Err(Error::Ffmpeg(_)) if !options.mp3 => run_remote_clip_ffmpeg(
+            media,
+            &inputs,
+            is_merge,
+            clip,
+            dest,
+            options,
+            needs_extract_audio,
+            thumb_path.as_deref(),
+            true,
+        )
+        .await
+        .is_ok(),
+        Err(_) => false,
+    };
+    if let Some(tmp) = thumb_path {
+        let _ = fs::remove_file(tmp).await;
+    }
+    ok
+}
+
+fn push_ffmpeg_http_input(cmd: &mut tokio::process::Command, format: &Format, clip: ClipRange) {
+    cmd.args(["-seekable", "1", "-rw_timeout", "10000000"]);
+    let mut extra_headers = String::new();
+    for (k, v) in &format.headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("user-agent") {
+            cmd.args(["-user_agent", v]);
+        } else {
+            extra_headers.push_str(k);
+            extra_headers.push_str(": ");
+            extra_headers.push_str(v);
+            extra_headers.push_str("\r\n");
+        }
+    }
+    if !extra_headers.is_empty() {
+        cmd.args(["-headers", &extra_headers]);
+    }
+    if let Some(start) = clip.start {
+        cmd.args(["-ss", &format!("{start:.3}")]);
+    }
+    if let Some(end) = clip.end {
+        let dur = end - clip.start.unwrap_or(0.0);
+        if dur > 0.0 {
+            cmd.args(["-t", &format!("{dur:.3}")]);
+        }
+    }
+    cmd.arg("-i").arg(&format.url);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote_clip_ffmpeg(
+    media: &Media,
+    inputs: &[&Format],
+    is_merge: bool,
+    clip: ClipRange,
+    dest: &Path,
+    options: &DownloadOptions,
+    needs_extract_audio: bool,
+    thumb: Option<&Path>,
+    reencode: bool,
+) -> Result<()> {
+    let ext = dest.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let staged = dest.with_extension(format!("rjs-clip.{ext}"));
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true);
+    cmd.args(["-y", "-loglevel", "error"]);
+
+    for format in inputs {
+        push_ffmpeg_http_input(&mut cmd, format, clip);
+    }
+
+    let thumb_idx = inputs.len();
+    let attach_cover =
+        thumb.is_some() && matches!(ext, "mp4" | "m4a" | "mp3") && (!options.mp3 || !reencode);
+    if attach_cover && let Some(thumb) = thumb {
+        cmd.arg("-i").arg(thumb);
+    }
+
+    let audio_map = if is_merge { "1:a:0" } else { "0:a:0" };
+    if options.mp3 {
+        cmd.args(["-map", audio_map]);
+        if attach_cover {
+            cmd.args([
+                "-map",
+                &format!("{thumb_idx}:v:0"),
+                "-c:v",
+                "copy",
+                "-id3v2_version",
+                "3",
+            ]);
+        } else {
+            cmd.arg("-vn");
+        }
+        cmd.args(["-c:a", "libmp3lame", "-q:a", "2"]);
+    } else if needs_extract_audio {
+        cmd.args(["-map", audio_map]);
+        if attach_cover {
+            cmd.args([
+                "-map",
+                &format!("{thumb_idx}:v:0"),
+                "-c:v",
+                "mjpeg",
+                "-disposition:v:0",
+                "attached_pic",
+            ]);
+        } else {
+            cmd.arg("-vn");
+        }
+        if reencode {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        } else {
+            cmd.args(["-c:a", "copy"]);
+        }
+    } else {
+        if is_merge {
+            cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+        } else {
+            cmd.args(["-map", "0:v?", "-map", "0:a?"]);
+        }
+        if attach_cover {
+            cmd.args([
+                "-map",
+                &format!("{thumb_idx}:v:0"),
+                "-c:v:1",
+                "mjpeg",
+                "-disposition:v:1",
+                "attached_pic",
+            ]);
+        }
+        if reencode {
+            if ext == "mp4" {
+                cmd.args([
+                    "-c:v:0", "libx264", "-preset", "fast", "-crf", "20", "-c:a", "aac", "-b:a",
+                    "192k",
+                ]);
+            } else {
+                cmd.args(["-c", "copy"]);
+            }
+        } else {
+            cmd.args(["-c:v:0", "copy", "-c:a", "copy"]);
+        }
+        if ext == "mp4" {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+    }
+
+    if options.embed_metadata {
+        if let Some(title) = media.title.as_deref() {
+            cmd.args(["-metadata", &format!("title={title}")]);
+        }
+        if let Some(author) = media.author.as_deref() {
+            cmd.args(["-metadata", &format!("artist={author}")]);
+        }
+        cmd.args([
+            "-metadata",
+            &format!(
+                "comment={}:{}",
+                media.platform.name().to_lowercase(),
+                media.id
+            ),
+        ]);
+    }
+
+    cmd.arg(&staged);
+    let status = match tokio::time::timeout(Duration::from_secs(15), cmd.status()).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = fs::remove_file(&staged).await;
+            return Err(Error::Ffmpeg("remote clip timed out".into()));
+        }
+    };
+    match status {
+        Ok(s) if s.success() => {
+            let size = fs::metadata(&staged).await.map(|m| m.len()).unwrap_or(0);
+            if size == 0 {
+                let _ = fs::remove_file(&staged).await;
+                return Err(Error::Ffmpeg("remote clip produced an empty file".into()));
+            }
+            fs::rename(&staged, dest).await?;
+            Ok(())
+        }
+        Ok(s) => {
+            let _ = fs::remove_file(&staged).await;
+            Err(Error::Ffmpeg(format!("remote clip failed ({s})")))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&staged).await;
+            Err(Error::Io(e))
+        }
+    }
 }
 
 fn select_mp4_friendly(media: &Media) -> Result<Selection<'_>> {
@@ -608,7 +997,13 @@ async fn run_post_ffmpeg(
     }
 
     cmd.arg(&staged);
-    let status = cmd.status().await;
+    let status = match tokio::time::timeout(Duration::from_secs(15), cmd.status()).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = fs::remove_file(&staged).await;
+            return Err(Error::Ffmpeg("remote clip timed out".into()));
+        }
+    };
     match status {
         Ok(s) if s.success() => {
             fs::rename(&staged, dest).await?;
@@ -658,7 +1053,13 @@ pub async fn embed_subtitles(media_path: &Path, subtitles: &[(String, PathBuf)])
         cmd.args([&format!("-metadata:s:s:{i}"), &format!("language={code}")]);
     }
     cmd.arg(&staged);
-    let status = cmd.status().await;
+    let status = match tokio::time::timeout(Duration::from_secs(15), cmd.status()).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = fs::remove_file(&staged).await;
+            return Err(Error::Ffmpeg("remote clip timed out".into()));
+        }
+    };
     match status {
         Ok(s) if s.success() => {
             fs::rename(&staged, media_path).await?;
@@ -747,7 +1148,7 @@ async fn download_single(
     label: &str,
     options: &DownloadOptions,
     progress: &dyn Progress,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, f64)> {
     let mut candidates = vec![primary];
     if media.platform == crate::Platform::TikTok {
         let mut seen = std::collections::HashSet::from([primary.url.as_str()]);
@@ -801,7 +1202,7 @@ async fn download_single(
         candidates.extend(siblings.into_iter().take(2));
     }
     if candidates.len() == 1 {
-        return download_file(client, primary, dest, label, options, progress).await;
+        return download_file_with_offset(client, primary, dest, label, options, progress).await;
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut last_error = None;
@@ -816,14 +1217,15 @@ async fn download_single(
             .join(format!(".rjs-mirror-{}-{id}", std::process::id()));
         fs::create_dir(&attempt).await?;
         let target = attempt.join(dest.file_name().expect("media filename"));
-        let result = download_file(client, candidate, &target, label, options, progress).await;
+        let result =
+            download_file_with_offset(client, candidate, &target, label, options, progress).await;
         match result {
-            Ok(path) => {
+            Ok((path, offset)) => {
                 let final_path = dest.with_extension(path.extension().unwrap_or_default());
                 let moved = fs::rename(&path, &final_path).await;
                 let _ = fs::remove_dir_all(&attempt).await;
                 moved?;
-                return Ok(final_path);
+                return Ok((final_path, offset));
             }
             Err(error) => {
                 let _ = fs::remove_dir_all(&attempt).await;
@@ -840,6 +1242,22 @@ async fn download_single(
     Err(last_error.expect("at least one candidate"))
 }
 
+/// Downloads one format and returns `(saved_path, hls_clip_offset_secs)`.
+async fn download_file_with_offset(
+    client: &Client,
+    format: &Format,
+    dest: &Path,
+    label: &str,
+    options: &DownloadOptions,
+    progress: &dyn Progress,
+) -> Result<(PathBuf, f64)> {
+    if format.protocol == Protocol::Hls {
+        return hls::download(client, format, dest, label, options, progress).await;
+    }
+    let path = download_file(client, format, dest, label, options, progress).await?;
+    Ok((path, 0.0))
+}
+
 /// Downloads one format and returns where it was saved (normally `dest`).
 async fn download_file(
     client: &Client,
@@ -850,7 +1268,9 @@ async fn download_file(
     progress: &dyn Progress,
 ) -> Result<PathBuf> {
     if format.protocol == Protocol::Hls {
-        return hls::download(client, format, dest, label, options, progress).await;
+        return hls::download(client, format, dest, label, options, progress)
+            .await
+            .map(|(path, _)| path);
     }
     let mut headers = request_headers(format);
     let mut fallback_parts = None;
@@ -978,10 +1398,12 @@ async fn download_file(
                 Err(error) => return Err(error.into()),
             }
         }
-        match fs::remove_file(part_path(dest, "parts-manifest")).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        for suffix in ["parts-manifest", "pwrite-state", "part"] {
+            match fs::remove_file(part_path(dest, suffix)).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     Ok(dest.to_path_buf())
@@ -1033,6 +1455,11 @@ async fn download_pieces(
     progress: &dyn Progress,
 ) -> Result<()> {
     let count = (total / MIN_PIECE).clamp(1, options.connections.clamp(1, 32) as u64);
+    #[cfg(unix)]
+    if count > 1 {
+        return download_pieces_pwrite(client, url, headers, dest, total, count, label, progress)
+            .await;
+    }
     let piece = total.div_ceil(count);
     let pieces: Vec<(PathBuf, u64, u64)> = (0..count)
         .map(|i| {
@@ -1104,6 +1531,328 @@ async fn download_pieces(
     fs::rename(&joined, dest).await?;
     let _ = fs::remove_file(manifest).await;
     Ok(())
+}
+
+/// Zero-copy parallel range download: pre-allocates a single output file and writes
+/// all `count` parallel byte ranges directly at their exact offsets via `pwrite`
+/// (`FileExt::write_all_at`), then renames atomically without copying a single byte.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn download_pieces_pwrite(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    dest: &Path,
+    total: u64,
+    count: u64,
+    label: &str,
+    progress: &dyn Progress,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let validator = headers
+        .get(IF_MATCH)
+        .or_else(|| headers.get(IF_UNMODIFIED_SINCE))
+        .ok_or(Error::InvalidMedia("range download has no validator"))?;
+    let mut hash = Sha256::new();
+    hash.update(url.as_bytes());
+    hash.update([0]);
+    hash.update(validator.as_bytes());
+    hash.update(total.to_be_bytes());
+    hash.update(count.to_be_bytes());
+    let manifest_hash: [u8; 32] = hash.finalize().into();
+
+    let count_usize = count as usize;
+    let piece = total.div_ceil(count);
+    let ranges: Vec<(usize, u64, u64)> = (0..count)
+        .map(|i| {
+            let start = i * piece;
+            let end = start.saturating_add(piece).min(total) - 1;
+            (i as usize, start, end)
+        })
+        .collect();
+
+    let pwrite_path = part_path(dest, "part");
+    let state_path = part_path(dest, "pwrite-state");
+    let expected_state_len = 32 + count_usize * 8;
+
+    let mut written = vec![0u64; count_usize];
+    let resumed = match (
+        fs::metadata(&pwrite_path).await,
+        fs::read(&state_path).await,
+    ) {
+        (Ok(meta), Ok(data))
+            if meta.len() == total
+                && data.len() == expected_state_len
+                && data[..32] == manifest_hash =>
+        {
+            let mut valid = true;
+            for (idx, start, end) in &ranges {
+                let off = 32 + idx * 8;
+                let w = u64::from_be_bytes(data[off..off + 8].try_into().unwrap());
+                if w > end - start + 1 {
+                    valid = false;
+                    break;
+                }
+                written[*idx] = w;
+            }
+            valid
+        }
+        _ => false,
+    };
+
+    let std_file = if resumed {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pwrite_path)?
+    } else {
+        written.fill(0);
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&pwrite_path)?;
+        f.set_len(total)?;
+        save_pwrite_state(&state_path, &manifest_hash, &written)?;
+        f
+    };
+
+    let already: u64 = written.iter().sum();
+    progress.start(label, Some(total), already);
+
+    let shared_file = Arc::new(std_file);
+    let state = Arc::new(Mutex::new(written));
+
+    try_join_all(ranges.iter().map(|&(idx, start, end)| {
+        fetch_range_pwrite(
+            client,
+            url,
+            headers,
+            Arc::clone(&shared_file),
+            Arc::clone(&state),
+            &state_path,
+            manifest_hash,
+            idx,
+            start,
+            end,
+            total,
+            progress,
+        )
+    }))
+    .await?;
+
+    drop(shared_file);
+    fs::rename(&pwrite_path, dest).await?;
+    let _ = fs::remove_file(&state_path).await;
+    let _ = fs::remove_file(part_path(dest, "parts-manifest")).await;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn save_pwrite_state(path: &Path, hash: &[u8; 32], written: &[u64]) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(32 + written.len() * 8);
+    buf.extend_from_slice(hash);
+    for &w in written {
+        buf.extend_from_slice(&w.to_be_bytes());
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &buf)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn fetch_range_pwrite(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    file: Arc<std::fs::File>,
+    state: Arc<Mutex<Vec<u64>>>,
+    state_path: &Path,
+    manifest_hash: [u8; 32],
+    idx: usize,
+    start: u64,
+    end: u64,
+    total: u64,
+    progress: &dyn Progress,
+) -> Result<()> {
+    let want = end - start + 1;
+    let mut failures = 0;
+    loop {
+        let have = state.lock().expect("pwrite state lock")[idx];
+        if have > want {
+            return Err(Error::InvalidMedia(
+                "downloaded range exceeds its expected size",
+            ));
+        }
+        if have == want {
+            return Ok(());
+        }
+
+        let chunk_end = end.min((start + have).saturating_add(MAX_RANGE_CHUNK - 1));
+        let (result, received) = stream_range_pwrite(
+            client,
+            url,
+            headers,
+            &file,
+            start + have,
+            chunk_end,
+            total,
+            progress,
+        )
+        .await;
+        if received > 0 {
+            let mut guard = state.lock().expect("pwrite state lock");
+            guard[idx] = have + received;
+            let _ = save_pwrite_state(state_path, &manifest_hash, &guard);
+        }
+        if result.is_ok() {
+            failures = 0;
+            continue;
+        }
+        let now_have = state.lock().expect("pwrite state lock")[idx];
+        if now_have == want {
+            return result;
+        }
+        if matches!(&result, Err(Error::InvalidMedia(_)))
+            || matches!(&result, Err(Error::Network(error)) if error.status().is_some())
+        {
+            return result;
+        }
+        if now_have > have {
+            failures = 0;
+            continue;
+        }
+        failures += 1;
+        if failures > RETRIES {
+            return result.and(Err(Error::Io(std::io::Error::other(
+                "server stopped sending data before the download finished",
+            ))));
+        }
+        tokio::time::sleep(Duration::from_millis(500 * u64::from(failures))).await;
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn stream_range_pwrite(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+    file: &std::fs::File,
+    start: u64,
+    end: u64,
+    total: u64,
+    progress: &dyn Progress,
+) -> (Result<()>, u64) {
+    use std::os::unix::fs::FileExt;
+
+    let mut resp = match client
+        .http_for(url)
+        .get(url)
+        .headers(headers.clone())
+        .header(RANGE, format!("bytes={start}-{end}"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+    {
+        Ok(r) => r,
+        Err(e) => return (Err(e.into()), 0),
+    };
+    if let Err(e) = reject_text_response(resp.headers()) {
+        return (Err(e), 0);
+    }
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
+        return (
+            Err(Error::InvalidMedia(
+                "server ignored the requested byte range",
+            )),
+            0,
+        );
+    }
+    if content_range(resp.headers()) != Some((start, end, total)) {
+        return (
+            Err(Error::InvalidMedia(
+                "server returned an inconsistent byte range",
+            )),
+            0,
+        );
+    }
+    if let Err(e) = reject_encoded_response(resp.headers()) {
+        return (Err(e), 0);
+    }
+    if let (Some(expected), Some(actual)) = (headers.get(IF_MATCH), resp.headers().get(ETAG))
+        && expected != actual
+    {
+        return (
+            Err(Error::InvalidMedia(
+                "server returned a different representation",
+            )),
+            0,
+        );
+    }
+    if let (Some(expected), Some(actual)) = (
+        headers.get(IF_UNMODIFIED_SINCE),
+        resp.headers().get(LAST_MODIFIED),
+    ) && expected != actual
+    {
+        return (
+            Err(Error::InvalidMedia(
+                "server returned a different representation",
+            )),
+            0,
+        );
+    }
+    let expected = end - start + 1;
+    if resp
+        .content_length()
+        .is_some_and(|length| length != expected)
+    {
+        return (
+            Err(Error::InvalidMedia(
+                "byte range has an inconsistent content length",
+            )),
+            0,
+        );
+    }
+
+    let mut received = 0u64;
+    let mut write_offset = start;
+    let mut buf = Vec::with_capacity(256 * 1024);
+    let result: Result<()> = async {
+        while let Some(chunk) = resp.chunk().await? {
+            let chunk_len = chunk.len() as u64;
+            if received + chunk_len > expected {
+                return Err(Error::InvalidMedia(
+                    "byte range body exceeds its expected size",
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+            if buf.len() >= 256 * 1024 {
+                file.write_all_at(&buf, write_offset)?;
+                write_offset += buf.len() as u64;
+                received += buf.len() as u64;
+                buf.clear();
+            }
+            progress.advance(chunk_len);
+        }
+        if !buf.is_empty() {
+            file.write_all_at(&buf, write_offset)?;
+            received += buf.len() as u64;
+            buf.clear();
+        }
+        if received != expected {
+            return Err(Error::InvalidMedia("byte range body is truncated"));
+        }
+        Ok(())
+    }
+    .await;
+    if !buf.is_empty() && file.write_all_at(&buf, write_offset).is_ok() {
+        received += buf.len() as u64;
+    }
+    (result, received)
 }
 
 /// Downloads bytes `start..=end` into `path`, resuming after network errors.
@@ -1393,6 +2142,63 @@ async fn merge(video: &Path, audio: &Path, dest: &Path) -> Result<()> {
         Err(Error::Ffmpeg(
             "ffmpeg is not installed; it's needed to join video and audio".into(),
         ))
+    }
+}
+
+/// Joins video and audio streams while trimming each stream relative to its own
+/// HLS slice offset so clipped HLS segments stay lip-synced to the millisecond.
+async fn merge_clipped(
+    video: &Path,
+    video_offset: f64,
+    audio: &Path,
+    audio_offset: f64,
+    clip: ClipRange,
+    dest: &Path,
+) -> Result<()> {
+    let ext = dest.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let staged = dest.with_extension(format!("rjs-merge-clip.{ext}"));
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.kill_on_drop(true);
+    cmd.args(["-y", "-loglevel", "error"]);
+
+    let duration = clip.end.map(|e| (e - clip.start.unwrap_or(0.0)).max(0.1));
+    if let Some(start) = clip.start {
+        cmd.args(["-ss", &format!("{:.3}", (start - video_offset).max(0.0))]);
+    }
+    if let Some(dur) = duration {
+        cmd.args(["-t", &format!("{dur:.3}")]);
+    }
+    cmd.arg("-i").arg(video);
+
+    if let Some(start) = clip.start {
+        cmd.args(["-ss", &format!("{:.3}", (start - audio_offset).max(0.0))]);
+    }
+    if let Some(dur) = duration {
+        cmd.args(["-t", &format!("{dur:.3}")]);
+    }
+    cmd.arg("-i").arg(audio);
+
+    cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+    if ext == "mp4" {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.arg(&staged);
+    let status = cmd.status().await;
+    match status {
+        Ok(s) if s.success() => {
+            fs::rename(&staged, dest).await?;
+            Ok(())
+        }
+        Ok(s) => {
+            let _ = fs::remove_file(&staged).await;
+            Err(Error::Ffmpeg(format!(
+                "joining clipped streams failed ({s})"
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::Ffmpeg(
+            "ffmpeg is not installed; it's needed to join video and audio".into(),
+        )),
+        Err(e) => Err(Error::Io(e)),
     }
 }
 
@@ -2394,5 +3200,69 @@ mod tests {
         assert_eq!(fs::read(&saved.path).await.unwrap(), b"video");
         fs::remove_dir_all(dir).await.unwrap();
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multi_piece_pwrite_downloads_and_assembles_without_copy() {
+        use std::io::Write;
+        // Build a deterministic 2.5 MiB binary payload (> 2 * MIN_PIECE so count = 2).
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 512 * 1024))
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let total = payload.len();
+        let payload_arc = Arc::new(payload);
+        let payload_srv = Arc::clone(&payload_arc);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/big.mp4", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // Serve 3 requests: 1 probe (0-0) + 2 parallel pieces.
+            for _ in 0..3 {
+                let mut socket = crate::test_http::accept(&listener).unwrap();
+                let req = String::from_utf8_lossy(&crate::test_http::request(&mut socket).unwrap())
+                    .to_ascii_lowercase();
+                let range_line = req
+                    .lines()
+                    .find(|l| l.starts_with("range: bytes="))
+                    .expect("range header");
+                let (s, e) = range_line
+                    .trim_start_matches("range: bytes=")
+                    .trim()
+                    .split_once('-')
+                    .unwrap();
+                let start: usize = s.parse().unwrap();
+                let end: usize = e.parse().unwrap();
+                let slice = &payload_srv[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nETag: \"big-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                socket.write_all(header.as_bytes()).unwrap();
+                socket.write_all(slice).unwrap();
+            }
+        });
+
+        let path = test_path("pwrite-big.mp4");
+        let options = DownloadOptions {
+            connections: 2,
+            ..Default::default()
+        };
+        download_file(
+            &Client::new().unwrap(),
+            &Format::mp4("big", &url),
+            &path,
+            "video",
+            &options,
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fs::read(&path).await.unwrap(), *payload_arc);
+        assert!(!part_path(&path, "part").exists());
+        assert!(!part_path(&path, "pwrite-state").exists());
+        fs::remove_file(&path).await.unwrap();
+        server.join().unwrap();
     }
 }

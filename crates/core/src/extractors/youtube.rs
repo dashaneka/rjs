@@ -19,6 +19,7 @@ const BROWSE: &str = "https://www.youtube.com/youtubei/v1/browse";
 const SW_JS_DATA: &str = "https://www.youtube.com/sw.js_data";
 const ORIGIN: &str = "https://www.youtube.com";
 const PLAYLIST_BATCH: usize = 4;
+const VISITOR_CACHE_TTL_SECS: u64 = 6 * 3600;
 // VisionOS exposes ordinary URLs without a JS challenge. Android is still
 // useful for videos (including made-for-kids videos) that VisionOS refuses.
 const VISION_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
@@ -163,18 +164,28 @@ impl Pager {
     }
 }
 
-/// Fetches a lightweight YouTube visitor ID (`sw.js_data`, ~2.6 KB) once per `Client`
-/// session, avoiding a ~900 KB watch-page HTML download on every video.
+/// Fetches a lightweight YouTube visitor ID (`sw.js_data`, ~2.6 KB) and caches it
+/// in memory and on disk (`~/.cache/rjs/youtube_visitor`, 6h TTL) so subsequent runs
+/// skip the extra HTTP roundtrip completely.
 async fn ensure_visitor(client: &Client, watch_fallback_id: Option<&str>) -> Option<String> {
     if let Some(cached) = client.youtube_visitor() {
         return Some(cached);
     }
+    if let Some(disk_cached) = load_disk_visitor() {
+        client.set_youtube_visitor(disk_cached.clone());
+        return Some(disk_cached);
+    }
+    fetch_fresh_visitor(client, watch_fallback_id).await
+}
+
+async fn fetch_fresh_visitor(client: &Client, watch_fallback_id: Option<&str>) -> Option<String> {
     if let Ok(resp) = client.http.get(SW_JS_DATA).send().await
         && let Ok(resp) = resp.error_for_status()
         && let Ok(body) = resp.text().await
         && let Some(visitor) = visitor_from_sw_data(&body)
     {
         client.set_youtube_visitor(visitor.clone());
+        save_disk_visitor(&visitor);
         return Some(visitor);
     }
     let id = watch_fallback_id?;
@@ -186,8 +197,74 @@ async fn ensure_visitor(client: &Client, watch_fallback_id: Option<&str>) -> Opt
         .and_then(|p| visitor_data(&p.html));
     if let Some(v) = &visitor {
         client.set_youtube_visitor(v.clone());
+        save_disk_visitor(v);
     }
     visitor
+}
+
+fn visitor_cache_path() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                std::path::PathBuf::from(xdg)
+                    .join("rjs")
+                    .join("youtube_visitor"),
+            );
+        }
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .filter(|v| !v.is_empty())?;
+        Some(
+            std::path::PathBuf::from(home)
+                .join(".cache")
+                .join("rjs")
+                .join("youtube_visitor"),
+        )
+    }
+}
+
+fn parse_cached_visitor(contents: &str, now_secs: u64) -> Option<String> {
+    let (ts_raw, value) = contents.trim().split_once('\t')?;
+    let ts: u64 = ts_raw.parse().ok()?;
+    if now_secs.saturating_sub(ts) > VISITOR_CACHE_TTL_SECS {
+        return None;
+    }
+    (!value.is_empty() && !value.contains(['\r', '\n'])).then(|| value.to_owned())
+}
+
+fn load_disk_visitor() -> Option<String> {
+    let path = visitor_cache_path()?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    parse_cached_visitor(&contents, now)
+}
+
+fn save_disk_visitor(visitor: &str) {
+    let Some(path) = visitor_cache_path() else {
+        return;
+    };
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let payload = format!("{}\t{visitor}\n", now.as_secs());
+    if std::fs::write(&tmp, payload).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn clear_disk_visitor() {
+    if let Some(path) = visitor_cache_path() {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn visitor_from_sw_data(raw: &str) -> Option<String> {
@@ -300,7 +377,9 @@ async fn extract_video(
 ) -> Result<Vec<Media>> {
     // Reuse a cached lightweight visitor session; without this header VisionOS
     // can return LOGIN_REQUIRED for public videos.
-    let visitor = match known_visitor {
+    let from_cache = known_visitor.is_none()
+        && (client.youtube_visitor().is_some() || load_disk_visitor().is_some());
+    let mut visitor = match known_visitor {
         Some(v) => Some(v.to_owned()),
         None => ensure_visitor(client, Some(id)).await,
     };
@@ -308,29 +387,37 @@ async fn extract_video(
     let mut last_status = None;
     let mut last_reason = None;
     let mut last_error: Option<Error> = None;
-    for context in player_clients() {
-        let ua = context["userAgent"].as_str().unwrap();
-        let (client_number, version) = if context["clientName"] == "VISIONOS" {
-            ("101", "1.02")
-        } else {
-            ("3", context["clientVersion"].as_str().unwrap())
-        };
-        let mut request = client
-            .http
-            .post(PLAYER)
-            .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::ORIGIN, ORIGIN)
-            .header("X-Youtube-Client-Name", client_number)
-            .header("X-Youtube-Client-Version", version);
-        if let Some(visitor) = &visitor {
-            request = request.header("X-Goog-Visitor-Id", visitor);
+    for refresh_round in 0..2u8 {
+        if refresh_round == 1 {
+            if !from_cache || last_status.as_deref() != Some("LOGIN_REQUIRED") {
+                break;
+            }
+            clear_disk_visitor();
+            visitor = fetch_fresh_visitor(client, Some(id)).await;
         }
-        if let Some(auth) = &auth {
-            request = request
-                .header(reqwest::header::AUTHORIZATION, auth)
-                .header("X-Origin", ORIGIN);
-        }
-        let response: Value = match async {
+        for context in player_clients() {
+            let ua = context["userAgent"].as_str().unwrap();
+            let (client_number, version) = if context["clientName"] == "VISIONOS" {
+                ("101", "1.02")
+            } else {
+                ("3", context["clientVersion"].as_str().unwrap())
+            };
+            let mut request = client
+                .http
+                .post(PLAYER)
+                .header(reqwest::header::USER_AGENT, ua)
+                .header(reqwest::header::ORIGIN, ORIGIN)
+                .header("X-Youtube-Client-Name", client_number)
+                .header("X-Youtube-Client-Version", version);
+            if let Some(visitor) = &visitor {
+                request = request.header("X-Goog-Visitor-Id", visitor);
+            }
+            if let Some(auth) = &auth {
+                request = request
+                    .header(reqwest::header::AUTHORIZATION, auth)
+                    .header("X-Origin", ORIGIN);
+            }
+            let response: Value = match async {
             request
                 .json(&json!({
                     "context": {"client": context}, "videoId": id,
@@ -351,51 +438,54 @@ async fn extract_video(
                 continue;
             }
         };
-        last_status = text(&response, "/playabilityStatus/status");
-        last_reason = text(&response, "/playabilityStatus/reason");
-        if last_status.as_deref() != Some("OK") {
-            continue;
-        }
-        if response["videoDetails"]["isLive"].as_bool() == Some(true) {
-            return Err(fail(
-                Platform::YouTube,
-                "live streams aren't supported; try a finished video",
-            ));
-        }
-        let mut media = read_media(&response, id, ua);
-        // VisionOS can also offer higher-bitrate HLS qualities (e.g. itag 616).
-        // An HLS fetch failure must not discard otherwise usable direct URLs.
-        if let Some(manifest) =
-            text(&response, "/streamingData/hlsManifestUrl").filter(|url| media_url(url).is_some())
-        {
-            let headers = vec![("User-Agent".into(), ua.into())];
-            if let Ok(formats) = crate::download::hls::formats(client, &manifest, &headers).await {
-                let mut seen_urls = HashSet::new();
-                for format in formats {
-                    if !seen_urls.insert(format.url.clone()) {
-                        continue;
-                    }
-                    let mut format = format;
-                    if format.has_video
-                        && let Some(itag) = Url::parse(&format.url).ok().and_then(|u| {
-                            let parts: Vec<_> = u.path_segments()?.collect();
-                            parts
-                                .windows(2)
-                                .find(|p| p[0] == "itag")
-                                .map(|p| p[1].to_owned())
-                        })
-                    {
-                        format.id = format!("hls-{itag}");
-                    }
-                    media.formats.push(format);
-                }
-                unique_ids(&mut media.formats);
+            last_status = text(&response, "/playabilityStatus/status");
+            last_reason = text(&response, "/playabilityStatus/reason");
+            if last_status.as_deref() != Some("OK") {
+                continue;
             }
-        }
-        // Keep all offered resolutions. Don't mistake a first-byte probe for
-        // proof that the entire download will work, or silently lower quality.
-        if !media.formats.is_empty() {
-            return Ok(vec![media]);
+            if response["videoDetails"]["isLive"].as_bool() == Some(true) {
+                return Err(fail(
+                    Platform::YouTube,
+                    "live streams aren't supported; try a finished video",
+                ));
+            }
+            let mut media = read_media(&response, id, ua);
+            // VisionOS can also offer higher-bitrate HLS qualities (e.g. itag 616).
+            // An HLS fetch failure must not discard otherwise usable direct URLs.
+            if let Some(manifest) = text(&response, "/streamingData/hlsManifestUrl")
+                .filter(|url| media_url(url).is_some())
+            {
+                let headers = vec![("User-Agent".into(), ua.into())];
+                if let Ok(formats) =
+                    crate::download::hls::formats(client, &manifest, &headers).await
+                {
+                    let mut seen_urls = HashSet::new();
+                    for format in formats {
+                        if !seen_urls.insert(format.url.clone()) {
+                            continue;
+                        }
+                        let mut format = format;
+                        if format.has_video
+                            && let Some(itag) = Url::parse(&format.url).ok().and_then(|u| {
+                                let parts: Vec<_> = u.path_segments()?.collect();
+                                parts
+                                    .windows(2)
+                                    .find(|p| p[0] == "itag")
+                                    .map(|p| p[1].to_owned())
+                            })
+                        {
+                            format.id = format!("hls-{itag}");
+                        }
+                        media.formats.push(format);
+                    }
+                    unique_ids(&mut media.formats);
+                }
+            }
+            // Keep all offered resolutions. Don't mistake a first-byte probe for
+            // proof that the entire download will work, or silently lower quality.
+            if !media.formats.is_empty() {
+                return Ok(vec![media]);
+            }
         }
     }
     if last_status.is_none()
@@ -993,6 +1083,13 @@ mod tests {
         assert_eq!(
             visitor_from_sw_data(r#")]}'\n[[["Cgtfc0NIUjRXMXFodyjsu-LYBjIK"]]]"#).as_deref(),
             Some("Cgtfc0NIUjRXMXFodyjsu-LYBjIK")
+        );
+        assert_eq!(
+            parse_cached_visitor("1000\tCgtabc123\n", 2000).as_deref(),
+            Some("Cgtabc123")
+        );
+        assert!(
+            parse_cached_visitor("1000\tCgtabc123\n", 1000 + VISITOR_CACHE_TTL_SECS + 1).is_none()
         );
     }
 }
